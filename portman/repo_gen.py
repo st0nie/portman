@@ -317,7 +317,9 @@ def init_aur_overlay(aur_dir: Path) -> None:
     (aur_dir / "profiles").mkdir(parents=True, exist_ok=True)
     (aur_dir / "metadata").mkdir(parents=True, exist_ok=True)
     (aur_dir / "profiles" / "repo_name").write_text("aur\n", encoding="utf-8")
-    (aur_dir / "profiles" / "categories").write_text(f"{ARCH_CATEGORY}\n", encoding="utf-8")
+    (aur_dir / "profiles" / "categories").write_text(
+        f"{ARCH_CATEGORY}\n{VIRTUAL_CATEGORY}\n", encoding="utf-8"
+    )
     (aur_dir / "metadata" / "layout.conf").write_text(
         "masters = arch\n"
         "cache-formats = md5-dict\n"
@@ -579,13 +581,19 @@ def generate_aur_overlay(
         if vp_file.is_file():
             virtual_providers = json.loads(vp_file.read_text(encoding="utf-8"))
 
-    # Merge AUR provides into virtual_providers for resolving intra-AUR deps
+    # Merge AUR provides into virtual_providers for resolving intra-AUR deps,
+    # and materialize virtual/arch-* ebuilds in ::aur for AUR-only provides!
+    official_virt_keys = set(virtual_providers.keys())
     aur_virt = build_virtual_providers(aur_pkgs)
     for k, v in aur_virt.items():
-        virtual_providers.setdefault(k, []).extend(x for x in v if x not in virtual_providers.get(k, []))
+        virtual_providers.setdefault(k, []).extend(
+            x for x in v if x not in virtual_providers.get(k, [])
+        )
 
     cache_aur_dir = aur_dir / "metadata" / "md5-cache" / ARCH_CATEGORY
+    cache_aur_virt_dir = aur_dir / "metadata" / "md5-cache" / VIRTUAL_CATEGORY
     cache_aur_dir.mkdir(parents=True, exist_ok=True)
+    cache_aur_virt_dir.mkdir(parents=True, exist_ok=True)
 
     count = 0
     for pkg in aur_pkgs.values():
@@ -597,5 +605,16 @@ def generate_aur_overlay(
         _write_if_changed(aur_dir / ARCH_CATEGORY / pn / f"{pf}.ebuild", eb_bytes)
         _write_if_changed(cache_aur_dir / pf, cache_bytes)
         count += 1
+
+    # Write virtual/arch-* ebuilds into ::aur for AUR-only provides (enables AUR -> AUR virtual deps!)
+    for token, plist in aur_virt.items():
+        if token in official_virt_keys:
+            continue
+        vpn_out, pvr, eb_bytes, cache_bytes = _render_virtual_and_cache(
+            token, virtual_providers[token]
+        )
+        pf = f"{vpn_out}-{pvr}"
+        _write_if_changed(aur_dir / VIRTUAL_CATEGORY / vpn_out / f"{pf}.ebuild", eb_bytes)
+        _write_if_changed(cache_aur_virt_dir / pf, cache_bytes)
 
     return count

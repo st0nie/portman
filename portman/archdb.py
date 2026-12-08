@@ -278,10 +278,27 @@ def fetch_aur_rpc_packages(pkg_names: list[str]) -> dict[str, ArchPackage]:
     return pkgs
 
 
+def search_aur_by_provides(provide_name: str) -> list[str]:
+    """Query AUR RPC v5 for AUR packages whose `Provides` matches `provide_name`."""
+    qs = urllib.parse.urlencode({"by": "provides"})
+    url = f"{AUR_RPC_URL}/search/{urllib.parse.quote(provide_name)}?{qs}"
+    try:
+        raw = download_bytes(url, timeout=20)
+        payload = json.loads(raw.decode("utf-8"))
+        return [item["Name"] for item in payload.get("results", []) if "Name" in item]
+    except Exception:
+        return []
+
+
 def fetch_aur_rpc_recursive(
     seed_names: list[str], official_names: set[str], official_provides: set[str]
 ) -> dict[str, ArchPackage]:
-    """Recursively resolve AUR packages and their transitive AUR dependencies via RPC."""
+    """Recursively resolve AUR packages and their transitive AUR dependencies via RPC.
+
+    Handles:
+    - Direct AUR -> AUR `Depends` and `MakeDepends` (arbitrary depth, cycle-safe)
+    - AUR -> AUR virtual `Provides` fallback via AUR RPC `search?by=provides`
+    """
     from portman.version import parse_arch_dep
 
     resolved: dict[str, ArchPackage] = {}
@@ -295,6 +312,19 @@ def fetch_aur_rpc_recursive(
             continue
         seen.update(batch)
         fetched = fetch_aur_rpc_packages(batch)
+
+        # Fallback: for any requested dep not found by exact AUR package name,
+        # search AUR packages by `Provides` (e.g. dep on `foo` provided by `foo-git`/`foo-bin`)
+        missing = [n for n in batch if n not in fetched]
+        for miss in missing:
+            providers = search_aur_by_provides(miss)
+            if providers:
+                # Prefer shortest / non-git / exact-prefix provider first
+                providers.sort(key=lambda s: (1 if s.endswith("-git") else 0, len(s), s))
+                top = providers[0]
+                if top not in seen:
+                    queue.append(top)
+
         for name, pkg in fetched.items():
             resolved[name] = pkg
             for dep_list in (pkg.depends, pkg.makedepends):
