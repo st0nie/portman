@@ -10,6 +10,7 @@ from portman.source_fetch import (
     compute_checksum,
     inspect_pkgbuild_metadata,
     parse_source_entry,
+    resolve_pkgbuild_candidates,
     verify_source_checksums,
 )
 
@@ -74,6 +75,27 @@ class TestPkgbuildSupport(unittest.TestCase):
             self.assertEqual(meta["options"], ["!lto", "staticlibs"])
             self.assertEqual(meta["validpgpkeys"], ["DEADBEEF"])
             self.assertEqual(meta["checksums"]["b2sums"], ["SKIP", "SKIP", "SKIP"])
+
+    def test_custom_repo_pkgbuild_uri_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conf_dir = Path(tmp) / "etc/portage"
+            (conf_dir / "repos.conf").mkdir(parents=True)
+            (conf_dir / "repos.conf/archlinuxcn.conf").write_text(
+                "[archlinuxcn]\n"
+                "location = /var/db/repos/archlinuxcn\n"
+                "sync-type = portman\n"
+                "sync-uri = https://mirrors.ustc.edu.cn/archlinuxcn/$arch\n"
+                "sync-portman-pkgbuild-uri = git-subdir+https://github.com/archlinuxcn/repo.git#archlinuxcn/$pkgbase\n",
+                encoding="utf-8",
+            )
+            cands = resolve_pkgbuild_candidates("archlinuxcn", "yay", conf_dir=conf_dir)
+            self.assertEqual(
+                cands,
+                [
+                    "git-subdir+https://github.com/archlinuxcn/repo.git#archlinuxcn/yay",
+                    "https://aur.archlinux.org/yay.git",
+                ],
+            )
 
 
 if __name__ == "__main__":

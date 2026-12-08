@@ -43,6 +43,7 @@ class CustomArchRepo:
     priority: int = 45
     keyring: str = ""
     verify_sig: bool = True
+    pkgbuild_uris: list[str] = field(default_factory=list)
 
     def db_url(self, mirror: str, arch: str) -> str:
         base = mirror.replace("$repo", self.name).replace("$arch", arch).rstrip("/")
@@ -89,6 +90,8 @@ def load_custom_repos(conf_dir: Path = Path("/etc/portage")) -> dict[str, Custom
                 continue
             loc = Path(sec.get("location", f"/var/db/repos/{name}").strip())
             verify_raw = sec.get("sync-portman-verify-sig", "yes").strip().lower()
+            raw_pb_uris = sec.get("sync-portman-pkgbuild-uri", "").strip()
+            pb_uris = [u.strip() for u in raw_pb_uris.replace(",", " ").split() if u.strip()]
             repos[name] = CustomArchRepo(
                 name=name,
                 urls=urls,
@@ -96,6 +99,7 @@ def load_custom_repos(conf_dir: Path = Path("/etc/portage")) -> dict[str, Custom
                 priority=int(sec.get("priority", "45").strip()),
                 keyring=sec.get("sync-portman-keyring", "").strip(),
                 verify_sig=verify_raw not in ("0", "false", "no"),
+                pkgbuild_uris=pb_uris,
             )
     return repos
 

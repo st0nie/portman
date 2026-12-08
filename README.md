@@ -88,6 +88,9 @@ sync-uri = https://mirrors.ustc.edu.cn/archlinuxcn/$arch
 sync-portman-mirrors = https://mirrors.aliyun.com/archlinuxcn/$arch https://repo.archlinuxcn.org/$arch
 sync-portman-keyring = /usr/share/pacman/keyrings/archlinuxcn.gpg
 sync-portman-verify-sig = yes
+# Optional: PKGBUILD sources when building ::archlinuxcn packages with USE="source"
+# Supports `git-subdir+<monorepo_url>#<subpath>` sparse checkout & per-pkg git URLs (auto-falls back to AUR):
+sync-portman-pkgbuild-uri = git-subdir+https://github.com/archlinuxcn/repo.git#archlinuxcn/$pkgbase https://aur.archlinux.org/$pkgbase.git
 auto-sync = yes
 ```
 

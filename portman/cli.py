@@ -461,13 +461,14 @@ def cmd_internal_scanelf(_cfg: PortmanConfig, args: argparse.Namespace) -> int:
     return run_scanelf_compat(args.scanelf_args)
 
 
-def cmd_internal_fetch_pkgbuild(_cfg: PortmanConfig, args: argparse.Namespace) -> int:
+def cmd_internal_fetch_pkgbuild(cfg: PortmanConfig, args: argparse.Namespace) -> int:
     fetch_and_unpack_pkgbuild(
         repo=args.repo,
         pkgbase=args.pkgbase,
         dest=Path(args.dest),
         srcdir=Path(args.srcdir),
         arch_ver=args.arch_ver,
+        cfg=cfg,
     )
     return 0
 

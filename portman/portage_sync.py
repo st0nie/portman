@@ -32,6 +32,7 @@ module_spec = {
                 "sync-portman-mirrors",
                 "sync-portman-keyring",
                 "sync-portman-verify-sig",
+                "sync-portman-pkgbuild-uri",
             ),
         },
     },

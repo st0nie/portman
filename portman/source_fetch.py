@@ -24,7 +24,12 @@ import urllib.parse
 from pathlib import Path
 
 from portman.archdb import _should_bypass_proxy
-from portman.config import ARCH_PACKAGING_GIT_BASE, AUR_GIT_BASE
+from portman.config import (
+    ARCH_PACKAGING_GIT_BASE,
+    AUR_GIT_BASE,
+    PortmanConfig,
+    load_custom_repos,
+)
 
 SRC_CACHE_DIR = Path("/var/cache/portman/src")
 
@@ -45,34 +50,118 @@ def _arch_gitlab_slug(pkgbase: str) -> str:
     return pkgbase.replace("+", "-")
 
 
-def clone_pkgbuild(repo: str, pkgbase: str, dest: Path, arch_ver: str = "") -> None:
-    """Clone PKGBUILD git repo from AUR or Arch GitLab packaging.
+def _clone_git_subdir(repo_url: str, subdir: str, dest: Path) -> None:
+    """Sparse-checkout a single subdirectory (containing PKGBUILD) from a monorepo."""
+    clean_subdir = subdir.strip("/")
+    with tempfile.TemporaryDirectory(prefix="portman-sparse-") as tmp:
+        tmp_repo = Path(tmp) / "repo"
+        res = subprocess.run(
+            ["git", "clone", "--depth=1", "--filter=blob:none", "--no-checkout", repo_url, str(tmp_repo)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"sparse git clone {repo_url} failed: {res.stderr.strip()}")
+        res = subprocess.run(
+            ["git", "-C", str(tmp_repo), "sparse-checkout", "set", "--no-cone", f"/{clean_subdir}/"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"sparse-checkout set /{clean_subdir}/ failed: {res.stderr.strip()}")
+        res = subprocess.run(
+            ["git", "-C", str(tmp_repo), "checkout"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"sparse checkout failed: {res.stderr.strip()}")
 
-    For official Arch packages, attempts to check out the exact `arch_ver` tag
-    (replacing `:` with `-` per Arch's GitLab tag convention, e.g. `1:2.0-1` -> `1-2.0-1`)
-    so the PKGBUILD matches the exact synced version.
+        sub_path = tmp_repo / clean_subdir
+        if not (sub_path / "PKGBUILD").is_file():
+            raise RuntimeError(f"PKGBUILD not found at {clean_subdir}/PKGBUILD in {repo_url}")
+
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(sub_path, dest)
+
+
+def resolve_pkgbuild_candidates(
+    repo: str, pkgbase: str, conf_dir: Path = Path("/etc/portage")
+) -> list[str]:
+    """Return ordered list of PKGBUILD source URIs to try for `(repo, pkgbase)`.
+
+    Supports:
+    - `aur` -> AUR git repo
+    - Third-party repos configured in `/etc/portage/repos.conf/*.conf` ->
+      `sync-portman-pkgbuild-uri` entries (supporting `$pkgbase`, `$repo`, and
+      `git-subdir+<url>#<subpath>` monorepo sparse checkouts) + automatic AUR fallback
+    - Official Arch repos (`core`, `extra`, `multilib`) -> Arch GitLab packaging
     """
+    if repo == "aur":
+        return [f"{AUR_GIT_BASE}/{pkgbase}.git"]
+
+    custom_repos = load_custom_repos(conf_dir)
+    if repo in custom_repos:
+        crepo = custom_repos[repo]
+        uris: list[str] = []
+        for tmpl in crepo.pkgbuild_uris:
+            expanded = tmpl.replace("$pkgbase", pkgbase).replace("$repo", repo)
+            uris.append(expanded)
+        aur_fallback = f"{AUR_GIT_BASE}/{pkgbase}.git"
+        if aur_fallback not in uris:
+            uris.append(aur_fallback)
+        return uris
+
+    git_base = os.environ.get("PORTMAN_ARCH_GIT_BASE", ARCH_PACKAGING_GIT_BASE).rstrip("/")
+    token = os.environ.get("PORTMAN_GITLAB_TOKEN", "").strip()
+    if token and git_base.startswith("https://"):
+        git_base = git_base.replace("https://", f"https://oauth2:{token}@", 1)
+    urls = [f"{git_base}/{pkgbase}.git"]
+    slug = _arch_gitlab_slug(pkgbase)
+    if slug != pkgbase:
+        urls.append(f"{git_base}/{slug}.git")
+    return urls
+
+
+def clone_pkgbuild(
+    repo: str,
+    pkgbase: str,
+    dest: Path,
+    arch_ver: str = "",
+    cfg: PortmanConfig | None = None,
+) -> None:
+    """Clone PKGBUILD from AUR, third-party `sync-portman-pkgbuild-uri`, or Arch GitLab."""
     if dest.exists():
         shutil.rmtree(dest)
 
-    urls: list[str] = []
-    if repo == "aur":
-        urls.append(f"{AUR_GIT_BASE}/{pkgbase}.git")
-    else:
-        git_base = os.environ.get("PORTMAN_ARCH_GIT_BASE", ARCH_PACKAGING_GIT_BASE).rstrip("/")
-        token = os.environ.get("PORTMAN_GITLAB_TOKEN", "").strip()
-        if token and git_base.startswith("https://"):
-            git_base = git_base.replace("https://", f"https://oauth2:{token}@", 1)
-        urls.append(f"{git_base}/{pkgbase}.git")
-        slug = _arch_gitlab_slug(pkgbase)
-        if slug != pkgbase:
-            urls.append(f"{git_base}/{slug}.git")
+    conf_dir = cfg.portage_conf_dir if cfg is not None else Path("/etc/portage")
+    urls = resolve_pkgbuild_candidates(repo, pkgbase, conf_dir=conf_dir)
+    is_official = repo in ("core", "extra", "multilib")
 
     last_err: Exception | None = None
     for url in urls:
-        # Try checking out exact Arch version tag first if provided
+        # Handle monorepo subdirectory sparse-checkout: `git-subdir+<repo_url>#<subdir>`
+        if url.startswith("git-subdir+"):
+            spec = url[len("git-subdir+") :]
+            if "#" not in spec:
+                last_err = RuntimeError(f"Invalid git-subdir+ URI (missing #subpath): {url}")
+                continue
+            repo_url, subdir = spec.split("#", 1)
+            try:
+                _clone_git_subdir(repo_url, subdir, dest)
+                return
+            except Exception as exc:
+                last_err = exc
+                if dest.exists():
+                    shutil.rmtree(dest)
+                continue
+
         clone_cmds: list[list[str]] = []
-        if repo != "aur" and arch_ver:
+        if is_official and arch_ver:
             git_tag = arch_ver.replace(":", "-")
             clone_cmds.append(["git", "clone", "--depth=1", "--branch", git_tag, url, str(dest)])
         clone_cmds.append(["git", "clone", "--depth=1", url, str(dest)])
@@ -314,10 +403,16 @@ def _clone_git_source(uri: str, local_name: str, srcdir: Path) -> None:
 
 
 def fetch_and_unpack_pkgbuild(
-    repo: str, pkgbase: str, dest: Path, srcdir: Path, *, arch_ver: str = ""
+    repo: str,
+    pkgbase: str,
+    dest: Path,
+    srcdir: Path,
+    *,
+    arch_ver: str = "",
+    cfg: PortmanConfig | None = None,
 ) -> None:
     """Clone PKGBUILD, fetch & verify all `source=()` entries (all hashes + PGP), and extract."""
-    clone_pkgbuild(repo, pkgbase, dest, arch_ver=arch_ver)
+    clone_pkgbuild(repo, pkgbase, dest, arch_ver=arch_ver, cfg=cfg)
     srcdir.mkdir(parents=True, exist_ok=True)
     SRC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
