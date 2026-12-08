@@ -22,6 +22,84 @@ AUR_GIT_BASE = "https://aur.archlinux.org"
 ARCH_PACKAGING_GIT_BASE = "https://gitlab.archlinux.org/archlinux/packaging/packages"
 
 
+@dataclass
+class CustomArchRepo:
+    """Third-party Arch binary repository declared natively in `/etc/portage/repos.conf/*.conf`.
+
+    Example `/etc/portage/repos.conf/archlinuxcn.conf`:
+        [archlinuxcn]
+        location = /var/db/repos/archlinuxcn
+        priority = 45
+        sync-type = portman
+        sync-uri = https://mirrors.ustc.edu.cn/archlinuxcn/$arch
+        auto-sync = yes
+        sync-portman-keyring = /usr/share/pacman/keyrings/archlinuxcn.gpg
+        sync-portman-verify-sig = yes
+    """
+
+    name: str
+    urls: list[str]
+    location: Path
+    priority: int = 45
+    keyring: str = ""
+    verify_sig: bool = True
+
+    def db_url(self, mirror: str, arch: str) -> str:
+        base = mirror.replace("$repo", self.name).replace("$arch", arch).rstrip("/")
+        return f"{base}/{self.name}.db"
+
+    def pkg_url(self, mirror: str, arch: str, filename: str) -> str:
+        base = mirror.replace("$repo", self.name).replace("$arch", arch).rstrip("/")
+        return f"{base}/{filename}"
+
+
+def load_custom_repos(conf_dir: Path = Path("/etc/portage")) -> dict[str, CustomArchRepo]:
+    """Discover third-party Arch binary repos natively from `/etc/portage/repos.conf/*.conf`.
+
+    Any section with `sync-type = portman` and an HTTP/HTTPS `sync-uri` (not the
+    built-in `arch` or `aur` repos) is automatically treated as an Arch binary overlay.
+    """
+    import configparser
+
+    repos_conf = conf_dir / "repos.conf"
+    files: list[Path] = []
+    if repos_conf.is_dir():
+        files = sorted(p for p in repos_conf.iterdir() if p.is_file() and not p.name.startswith("."))
+    elif repos_conf.is_file():
+        files = [repos_conf]
+
+    repos: dict[str, CustomArchRepo] = {}
+    for fpath in files:
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(fpath, encoding="utf-8")
+        except configparser.Error:
+            continue
+        for name in cp.sections():
+            if name in ("DEFAULT", "arch", "aur"):
+                continue
+            sec = cp[name]
+            if sec.get("sync-type", "").strip() != "portman":
+                continue
+            sync_uri = sec.get("sync-uri", "").strip()
+            extra_mirrors = sec.get("sync-portman-mirrors", "").strip()
+            raw_urls = [u for u in ([sync_uri] + extra_mirrors.replace(",", " ").split()) if u]
+            urls = [u for u in raw_urls if u.startswith(("http://", "https://", "file://"))]
+            if not urls:
+                continue
+            loc = Path(sec.get("location", f"/var/db/repos/{name}").strip())
+            verify_raw = sec.get("sync-portman-verify-sig", "yes").strip().lower()
+            repos[name] = CustomArchRepo(
+                name=name,
+                urls=urls,
+                location=loc,
+                priority=int(sec.get("priority", "45").strip()),
+                keyring=sec.get("sync-portman-keyring", "").strip(),
+                verify_sig=verify_raw not in ("0", "false", "no"),
+            )
+    return repos
+
+
 def read_pacman_mirrors(mirrorlist_path: Path = Path("/etc/pacman.d/mirrorlist")) -> list[str]:
     """Parse active Server = ... entries from Arch's mirrorlist."""
     mirrors: list[str] = []

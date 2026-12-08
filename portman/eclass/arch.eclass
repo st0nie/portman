@@ -264,7 +264,8 @@ arch_pkg_postinst() {
 		local hook_fn="post_install"
 		[[ -n "${REPLACING_VERSIONS:-}" ]] && hook_fn="post_upgrade"
 		einfo "Running Arch .INSTALL ${hook_fn} for ${ARCH_PKGNAME:-${PN}}"
-		bash -c "source '${T}/arch.install'; declare -F ${hook_fn} >/dev/null && ${hook_fn} '${ARCH_VER:-}'" || true
+		# Arch .INSTALL scriptlets expect cwd=/ (e.g. `etc/shells`) per libalpm convention
+		bash -c "cd / && source '${T}/arch.install' && if declare -F ${hook_fn} >/dev/null; then ${hook_fn} '${ARCH_VER:-}'; fi" || true
 	fi
 }
 

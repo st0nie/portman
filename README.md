@@ -60,6 +60,35 @@ dispatch-conf
 emerge --depclean
 ```
 
+## Adding Third-Party Arch Repositories (ArchLinuxCN, Chaotic-AUR, multilib, etc.)
+
+No presets or extra config files needed — just drop a standard Gentoo `/etc/portage/repos.conf/<name>.conf` file with `sync-type = portman` and an HTTP/HTTPS `sync-uri`!
+
+For example, to add **ArchLinuxCN** (`/etc/portage/repos.conf/archlinuxcn.conf`):
+
+```ini
+[archlinuxcn]
+location = /var/db/repos/archlinuxcn
+priority = 45
+sync-type = portman
+sync-uri = https://mirrors.ustc.edu.cn/archlinuxcn/$arch
+# Optional fallback mirrors (space-separated):
+sync-portman-mirrors = https://mirrors.aliyun.com/archlinuxcn/$arch https://repo.archlinuxcn.org/$arch
+sync-portman-keyring = /usr/share/pacman/keyrings/archlinuxcn.gpg
+sync-portman-verify-sig = yes
+auto-sync = yes
+```
+
+Then sync and install directly with `emerge`:
+
+```bash
+emerge --sync
+emerge -av archlinuxcn-keyring   # Enables PGP .sig verification for ::archlinuxcn
+emerge -av yay                   # Installs prebuilt binary from ::archlinuxcn (priority 45 > ::aur 40)!
+```
+
+The exact same syntax works for `multilib`, `chaotic-aur`, `cachyos`, or your own private Arch repo (supports `$repo` and `$arch` placeholders in `sync-uri`).
+
 ## Reproducible Podman E2E Test Suites
 
 ```bash

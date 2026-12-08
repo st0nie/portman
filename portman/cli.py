@@ -12,11 +12,12 @@ from portman import __version__
 from portman.archdb import (
     fetch_aur_full_dump,
     fetch_aur_rpc_recursive,
+    fetch_custom_repo_db,
     fetch_sync_dbs,
     read_local_pacman_db,
 )
 from portman.binhost import serve_binhost
-from portman.config import PortmanConfig
+from portman.config import PortmanConfig, load_custom_repos
 from portman.hooks import (
     flush_alpm_transaction,
     load_alpm_hooks,
@@ -27,6 +28,7 @@ from portman.migrate import migrate_from_pacman
 from portman.repo_gen import (
     generate_arch_repo,
     generate_aur_overlay,
+    generate_custom_repo_overlay,
     init_aur_overlay,
     read_provider_prefs,
     update_single_virtual,
@@ -35,6 +37,22 @@ from portman.source_fetch import fetch_and_unpack_pkgbuild
 
 
 def cmd_sync(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    # Single custom repo sync (invoked by `emerge --sync` for e.g. ::archlinuxcn)
+    if args.repo:
+        custom_repos = load_custom_repos(cfg.portage_conf_dir)
+        crepo = custom_repos.get(args.repo)
+        if crepo is None:
+            print(f"[portman] Unknown custom repo: {args.repo}", file=sys.stderr)
+            return 1
+        print(f"[portman] Syncing custom Arch repo '{crepo.name}'...", flush=True)
+        rpkgs = fetch_custom_repo_db(cfg, crepo, force=not args.no_download)
+        count = generate_custom_repo_overlay(cfg, crepo.name, rpkgs, overlay_dir=crepo.location)
+        print(
+            f"[portman] Generated ::{crepo.name} overlay ({count} packages) at {crepo.location}",
+            flush=True,
+        )
+        return 0
+
     official_pkgs = None
     if not args.aur_only:
         print(f"[portman] Syncing Arch official repos ({', '.join(cfg.repos)})...", flush=True)
@@ -49,6 +67,17 @@ def cmd_sync(cfg: PortmanConfig, args: argparse.Namespace) -> int:
             f"[portman] Generated ::arch repo ({len(index)} packages) at {cfg.arch_repo_dir}",
             flush=True,
         )
+
+        # Sync configured third-party Arch binary overlays unless --arch-only
+        if not args.arch_only:
+            for crepo in load_custom_repos(cfg.portage_conf_dir).values():
+                print(f"[portman] Syncing custom Arch repo '{crepo.name}'...", flush=True)
+                rpkgs = fetch_custom_repo_db(cfg, crepo, force=not args.no_download)
+                rcount = generate_custom_repo_overlay(cfg, crepo.name, rpkgs, overlay_dir=crepo.location)
+                print(
+                    f"[portman] Generated ::{crepo.name} overlay ({rcount} packages) at {crepo.location}",
+                    flush=True,
+                )
 
     if args.aur_full:
         print("[portman] Syncing full AUR metadata dump (packages-meta-ext-v1.json.gz)...", flush=True)
@@ -194,31 +223,67 @@ def cmd_status(cfg: PortmanConfig, _args: argparse.Namespace) -> int:
     print(f"portman {__version__}")
     print(f"  Mirrors           : {', '.join(cfg.mirrors[:2])}")
     print(f"  ::arch repo pkgs  : {official_count}")
+    for cname, crepo in sorted(load_custom_repos(cfg.portage_conf_dir).items()):
+        ccache = crepo.location / "metadata" / "md5-cache" / "arch"
+        ccount = len(list(ccache.iterdir())) if ccache.is_dir() else 0
+        print(f"  ::{cname:14s} : {ccount} (priority={crepo.priority})")
     print(f"  ::aur overlay pkgs: {aur_count}")
     print(f"  Installed (VDB)   : {vdb_count}")
     print(f"  @world set        : {world_count}")
-    print(f"  Binhost URL       : {cfg.binhost_url}")
     print(f"  Container mode    : {cfg.container_mode}")
     return 0
 
 
-def _verify_arch_pgp_sig(pkg_path: Path, sig_path: Path) -> bool:
-    """Verify an Arch `.pkg.tar.zst.sig` using gpgv against archlinux-keyring."""
+def _ensure_binary_keyring(keyring_path: Path, cache_dir: Path) -> Path:
+    """Convert ASCII-armored keyrings (like archlinuxcn.gpg) to binary format for `gpgv`."""
+    import hashlib
+    import shutil
+    import subprocess
+
+    try:
+        head = keyring_path.read_bytes()[:32]
+    except OSError:
+        return keyring_path
+    if not head.startswith(b"-----BEGIN "):
+        return keyring_path
+
+    gpg = shutil.which("gpg")
+    if not gpg:
+        return keyring_path
+
+    kr_cache = cache_dir / "keyrings"
+    kr_cache.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(keyring_path.read_bytes()).hexdigest()[:16]
+    bin_kr = kr_cache / f"{keyring_path.stem}-{digest}.gpg"
+    if not bin_kr.is_file():
+        res = subprocess.run(
+            [gpg, "--dearmor", "--output", str(bin_kr), str(keyring_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if res.returncode != 0:
+            return keyring_path
+    return bin_kr
+
+
+def _verify_arch_pgp_sig(
+    pkg_path: Path, sig_path: Path, extra_keyring: str = "", cache_dir: Path = Path("/var/cache/portman")
+) -> bool:
+    """Verify an Arch `.pkg.tar.zst.sig` using gpgv against archlinux/custom keyrings."""
     import shutil
     import subprocess
 
     gpgv = shutil.which("gpgv")
     if not gpgv:
-        return True  # gpgv unavailable (minimal env); SHA256 already verified
+        return True
 
-    keyrings = [
-        p
-        for p in (
-            Path("/etc/pacman.d/gnupg/pubring.gpg"),
-            Path("/usr/share/pacman/keyrings/archlinux.gpg"),
-        )
-        if p.is_file()
+    cand_keyrings = [
+        Path("/etc/pacman.d/gnupg/pubring.gpg"),
+        Path("/usr/share/pacman/keyrings/archlinux.gpg"),
     ]
+    if extra_keyring:
+        cand_keyrings.insert(0, Path(extra_keyring))
+    keyrings = [_ensure_binary_keyring(p, cache_dir) for p in cand_keyrings if p.is_file()]
     if not keyrings:
         return True
 
@@ -241,7 +306,23 @@ def cmd_internal_fetch_binpkg(cfg: PortmanConfig, args: argparse.Namespace) -> i
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / args.filename
     sig_target = cache_dir / f"{args.filename}.sig"
+
+    custom_repos = load_custom_repos(cfg.portage_conf_dir)
+    crepo = custom_repos.get(args.repo)
+    extra_keyring = crepo.keyring if crepo else ""
+
     verify_sig = os.environ.get("PORTMAN_VERIFY_SIG", "1") != "0"
+    if crepo is not None:
+        verify_sig = verify_sig and crepo.verify_sig
+        # When bootstrapping a third-party keyring package (e.g. archlinuxcn-keyring),
+        # its keyring file won't exist on disk yet — allow SHA256-only until installed.
+        if extra_keyring and not Path(extra_keyring).is_file():
+            verify_sig = False
+            print(
+                f"[portman] Note: {extra_keyring} not installed yet; verifying {args.filename} by SHA256 "
+                f"(install arch/{crepo.name}-keyring to enable PGP verification).",
+                flush=True,
+            )
 
     def _verify_sha(path: Path) -> bool:
         if not path.is_file():
@@ -251,17 +332,25 @@ def cmd_internal_fetch_binpkg(cfg: PortmanConfig, args: argparse.Namespace) -> i
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         return actual.lower() == args.sha256.lower()
 
-    if _verify_sha(target) and (not verify_sig or (sig_target.is_file() and _verify_arch_pgp_sig(target, sig_target))):
-        print(f"[portman] Using cached & verified official binary: {target}", flush=True)
+    if _verify_sha(target) and (
+        not verify_sig
+        or (sig_target.is_file() and _verify_arch_pgp_sig(target, sig_target, extra_keyring))
+    ):
+        print(f"[portman] Using cached & verified binary: {target}", flush=True)
         return 0
 
+    mirror_urls = (
+        [crepo.pkg_url(m, cfg.arch, args.filename) for m in crepo.urls]
+        if crepo is not None
+        else [cfg.pkg_url(m, args.repo, args.filename) for m in cfg.mirrors]
+    )
+
     last_err: Exception | None = None
-    for mirror in cfg.mirrors:
-        url = cfg.pkg_url(mirror, args.repo, args.filename)
+    for url in mirror_urls:
         sig_url = url + ".sig"
         try:
             if not _verify_sha(target):
-                print(f"[portman] Downloading official binary {url} ...", flush=True)
+                print(f"[portman] Downloading binary {url} ...", flush=True)
                 data = download_bytes(url, timeout=180)
                 if args.sha256:
                     actual = hashlib.sha256(data).hexdigest()
@@ -275,12 +364,12 @@ def cmd_internal_fetch_binpkg(cfg: PortmanConfig, args: argparse.Namespace) -> i
                 if not sig_target.is_file():
                     sig_data = download_bytes(sig_url, timeout=60)
                     sig_target.write_bytes(sig_data)
-                if not _verify_arch_pgp_sig(target, sig_target):
+                if not _verify_arch_pgp_sig(target, sig_target, extra_keyring):
                     target.unlink(missing_ok=True)
                     sig_target.unlink(missing_ok=True)
                     raise ValueError(f"PGP signature verification failed for {args.filename}")
                 print(
-                    f"[portman] Verified SHA256 + Arch PGP .sig OK ({target.stat().st_size // 1024} KiB)",
+                    f"[portman] Verified SHA256 + PGP .sig OK ({target.stat().st_size // 1024} KiB)",
                     flush=True,
                 )
             else:
@@ -464,12 +553,16 @@ def cmd_internal_ensure_aur(cfg: PortmanConfig, args: argparse.Namespace) -> int
 
         pn = arch_pkg_to_pn(name)
         in_arch = (cfg.arch_repo_dir / "arch" / pn).is_dir()
+        in_custom = any(
+            (crepo.location / "arch" / pn).is_dir()
+            for crepo in load_custom_repos(cfg.portage_conf_dir).values()
+        )
         in_aur = (cfg.aur_repo_dir / "arch" / pn).is_dir()
 
         if force_aur:
             if not in_aur:
                 candidates.append(name)
-        elif not in_arch and not in_aur:
+        elif not in_arch and not in_custom and not in_aur:
             candidates.append(name)
 
     if not candidates:
@@ -518,9 +611,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # sync
-    ps = sub.add_parser("sync", help="Sync Arch official DBs (and optionally full AUR) to Portage repos")
+    ps = sub.add_parser("sync", help="Sync Arch official DBs, custom repos.conf overlays, and AUR")
     ps.add_argument("--aur-full", action="store_true", help="Also sync full AUR packages-meta-ext-v1.json.gz")
     ps.add_argument("--aur-only", action="store_true", help="Only sync ::aur overlay (used by emerge --sync)")
+    ps.add_argument("--arch-only", action="store_true", help="Only sync ::arch official repo (used by emerge --sync)")
+    ps.add_argument("--repo", default=None, help="Sync a single custom repo declared in /etc/portage/repos.conf/")
     ps.add_argument("--no-download", action="store_true", help="Reuse cached .db files without downloading")
     ps.set_defaults(handler=cmd_sync)
 

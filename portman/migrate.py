@@ -120,38 +120,10 @@ def write_portage_config(cfg: PortmanConfig) -> None:
 
     # 2. repos.conf/portman.conf (wired to native `emerge --sync` via sync-type = portman!)
     from portman.portage_sync import install_portage_sync_plugin
+    from portman.repo_gen import write_repos_conf
 
     install_portage_sync_plugin()
-
-    # Disable Portage's built-in default [gentoo] repo so emerge --sync never tries Gentoo rsync
-    default_repos_conf = Path("/usr/share/portage/config/repos.conf")
-    if default_repos_conf.is_file():
-        default_repos_conf.write_text(
-            "# Replaced by portman (/etc/portage/repos.conf/portman.conf)\n"
-            "[DEFAULT]\n"
-            "main-repo = arch\n",
-            encoding="utf-8",
-        )
-
-    repos_conf_dir = conf_dir / "repos.conf"
-    repos_conf_dir.mkdir(parents=True, exist_ok=True)
-    (repos_conf_dir / "portman.conf").write_text(
-        "[DEFAULT]\n"
-        "main-repo = arch\n\n"
-        "[arch]\n"
-        f"location = {cfg.arch_repo_dir}\n"
-        "priority = 50\n"
-        "sync-type = portman\n"
-        "sync-uri = portman://arch\n"
-        "auto-sync = yes\n\n"
-        "[aur]\n"
-        f"location = {cfg.aur_repo_dir}\n"
-        "priority = 40\n"
-        "sync-type = portman\n"
-        "sync-uri = portman://aur\n"
-        "auto-sync = yes\n",
-        encoding="utf-8",
-    )
+    write_repos_conf(cfg)
 
     # 3. make.conf (zero-daemon design + preserve-libs for safe rolling .so upgrades!)
     features = ["preserve-libs", "-network-sandbox"]

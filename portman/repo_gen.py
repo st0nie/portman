@@ -23,7 +23,12 @@ import shutil
 from pathlib import Path
 
 from portman.archdb import ArchPackage, build_virtual_providers
-from portman.config import ARCH_CATEGORY, VIRTUAL_CATEGORY, PortmanConfig
+from portman.config import (
+    ARCH_CATEGORY,
+    VIRTUAL_CATEGORY,
+    PortmanConfig,
+    load_custom_repos,
+)
 from portman.version import (
     arch_dep_to_portage_atom,
     arch_pkg_to_pn,
@@ -549,6 +554,130 @@ def update_single_virtual(cfg: PortmanConfig, virt_name: str, preferred_pkg: str
     _write_if_changed(cfg.arch_repo_dir / VIRTUAL_CATEGORY / vpn / f"{pf}.ebuild", eb_bytes)
     _write_if_changed(cfg.arch_repo_dir / "metadata" / "md5-cache" / VIRTUAL_CATEGORY / pf, cache_bytes)
     return f"{VIRTUAL_CATEGORY}/{vpn}", plist
+
+
+def write_repos_conf(cfg: PortmanConfig) -> None:
+    """Write `/etc/portage/repos.conf/portman.conf` for built-in ::arch and ::aur repos.
+
+    Users can add any third-party Arch binary repo (e.g. archlinuxcn, chaotic-aur, multilib)
+    simply by creating `/etc/portage/repos.conf/<name>.conf` with `sync-type = portman`.
+    """
+    default_repos_conf = Path("/usr/share/portage/config/repos.conf")
+    if default_repos_conf.is_file():
+        default_repos_conf.write_text(
+            "# Replaced by portman (/etc/portage/repos.conf/portman.conf)\n"
+            "[DEFAULT]\n"
+            "main-repo = arch\n",
+            encoding="utf-8",
+        )
+
+    blocks = [
+        "[DEFAULT]\nmain-repo = arch",
+        (
+            "[arch]\n"
+            f"location = {cfg.arch_repo_dir}\n"
+            "priority = 50\n"
+            "sync-type = portman\n"
+            "sync-uri = portman://arch\n"
+            "auto-sync = yes"
+        ),
+        (
+            "[aur]\n"
+            f"location = {cfg.aur_repo_dir}\n"
+            "priority = 40\n"
+            "sync-type = portman\n"
+            "sync-uri = portman://aur\n"
+            "auto-sync = yes"
+        ),
+    ]
+
+    repos_conf_dir = cfg.portage_conf_dir / "repos.conf"
+    repos_conf_dir.mkdir(parents=True, exist_ok=True)
+    (repos_conf_dir / "portman.conf").write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+
+
+def generate_custom_repo_overlay(
+    cfg: PortmanConfig,
+    repo_name: str,
+    repo_pkgs: dict[str, ArchPackage],
+    overlay_dir: Path | None = None,
+) -> int:
+    """Materialize a third-party Arch binary repo declared in `/etc/portage/repos.conf/*.conf`
+    as a Portage overlay inheriting from `::arch`.
+    """
+    overlay_dir = overlay_dir or (cfg.repos_dir / repo_name)
+    (overlay_dir / "profiles").mkdir(parents=True, exist_ok=True)
+    (overlay_dir / "metadata").mkdir(parents=True, exist_ok=True)
+    (overlay_dir / "profiles" / "repo_name").write_text(f"{repo_name}\n", encoding="utf-8")
+    (overlay_dir / "profiles" / "categories").write_text(
+        f"{ARCH_CATEGORY}\n{VIRTUAL_CATEGORY}\n", encoding="utf-8"
+    )
+    (overlay_dir / "metadata" / "layout.conf").write_text(
+        "masters = arch\n"
+        "cache-formats = md5-dict\n"
+        "thin-manifests = true\n"
+        "sign-manifests = false\n"
+        "use-manifests = false\n",
+        encoding="utf-8",
+    )
+
+    eclass_path = cfg.arch_repo_dir / "eclass" / "arch.eclass"
+    if not eclass_path.is_file():
+        init_arch_profile(cfg.arch_repo_dir)
+    eclass_md5 = _md5_bytes(eclass_path.read_bytes())
+
+    known_packages: set[str] = set(repo_pkgs.keys())
+    virtual_providers: dict[str, list[str]] = {}
+    idx_file = cfg.state_dir / "arch_index.json"
+    if idx_file.is_file():
+        idx = json.loads(idx_file.read_text(encoding="utf-8"))
+        known_packages |= {rec["arch_name"] for rec in idx.values()}
+    vp_file = cfg.state_dir / "virtual_providers.json"
+    if vp_file.is_file():
+        virtual_providers = json.loads(vp_file.read_text(encoding="utf-8"))
+
+    official_virt_keys = set(virtual_providers.keys())
+    custom_virt = build_virtual_providers(repo_pkgs)
+    for k, v in custom_virt.items():
+        virtual_providers.setdefault(k, []).extend(
+            x for x in v if x not in virtual_providers.get(k, [])
+        )
+
+    cache_arch_dir = overlay_dir / "metadata" / "md5-cache" / ARCH_CATEGORY
+    cache_virt_dir = overlay_dir / "metadata" / "md5-cache" / VIRTUAL_CATEGORY
+    cache_arch_dir.mkdir(parents=True, exist_ok=True)
+    cache_virt_dir.mkdir(parents=True, exist_ok=True)
+
+    live_pfs: set[str] = set()
+    count = 0
+    for pkg in repo_pkgs.values():
+        rdepend, bdepend, iuse, _ = compute_pkg_deps(
+            pkg, known_packages, virtual_providers, is_official_bin=True
+        )
+        pn, pvr, eb_bytes, cache_bytes = _render_ebuild_and_cache(
+            pkg, rdepend, bdepend, iuse, eclass_md5
+        )
+        pf = f"{pn}-{pvr}"
+        live_pfs.add(pf)
+        _write_if_changed(overlay_dir / ARCH_CATEGORY / pn / f"{pf}.ebuild", eb_bytes)
+        _write_if_changed(cache_arch_dir / pf, cache_bytes)
+        count += 1
+
+    for token in custom_virt:
+        if token in official_virt_keys:
+            continue
+        vpn_out, pvr, eb_bytes, cache_bytes = _render_virtual_and_cache(
+            token, virtual_providers[token]
+        )
+        pf = f"{vpn_out}-{pvr}"
+        _write_if_changed(overlay_dir / VIRTUAL_CATEGORY / vpn_out / f"{pf}.ebuild", eb_bytes)
+        _write_if_changed(cache_virt_dir / pf, cache_bytes)
+
+    for existing_cache in cache_arch_dir.iterdir():
+        if existing_cache.name not in live_pfs:
+            existing_cache.unlink(missing_ok=True)
+
+    return count
 
 
 def generate_aur_overlay(

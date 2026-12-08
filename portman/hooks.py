@@ -352,5 +352,5 @@ def run_arch_install_script(cfg: PortmanConfig, cpv: str, func_name: str, arch_v
         f'  "{func_name}" "{arch_ver}"\n'
         f"fi\n"
     )
-    res = subprocess.run(["bash", "-c", script], check=False)
+    res = subprocess.run(["bash", "-c", script], cwd="/", check=False)
     return res.returncode

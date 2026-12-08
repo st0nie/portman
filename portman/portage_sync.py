@@ -27,7 +27,12 @@ module_spec = {
                 "exists": "Check whether repository exists",
             },
             "validate_config": CheckSyncConfig,
-            "module_specific_options": ("sync-portman-aur-full",),
+            "module_specific_options": (
+                "sync-portman-aur-full",
+                "sync-portman-mirrors",
+                "sync-portman-keyring",
+                "sync-portman-verify-sig",
+            ),
         },
     },
 }
@@ -89,8 +94,10 @@ class PortmanSync(NewBase):
             cmd = [self.bin_command, "sync", "--aur-only"]
             if aur_full:
                 cmd.append("--aur-full")
+        elif repo_name == "arch":
+            cmd = [self.bin_command, "sync", "--arch-only"]
         else:
-            cmd = [self.bin_command, "sync"]
+            cmd = [self.bin_command, "sync", "--repo", repo_name]
 
         exitcode = portage.process.spawn(cmd, **spawn_kwargs)
         if exitcode != os.EX_OK:

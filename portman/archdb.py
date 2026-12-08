@@ -181,6 +181,31 @@ def download_bytes(url: str, timeout: int = 60) -> bytes:
     return proc.stdout
 
 
+def fetch_custom_repo_db(
+    cfg: PortmanConfig, custom_repo: Any, *, force: bool = False
+) -> dict[str, ArchPackage]:
+    """Download and parse a third-party Arch `.db` (e.g. archlinuxcn, chaotic-aur, multilib)."""
+    db_cache = cfg.cache_dir / "sync"
+    db_cache.mkdir(parents=True, exist_ok=True)
+    db_file = db_cache / f"{custom_repo.name}.db"
+    if force or not db_file.is_file():
+        last_err: Exception | None = None
+        for mirror in custom_repo.urls:
+            url = custom_repo.db_url(mirror, cfg.arch)
+            try:
+                print(f"[portman] Downloading {url} ...", flush=True)
+                data = download_bytes(url, timeout=60)
+                db_file.write_bytes(data)
+                print(f"[portman] Downloaded {custom_repo.name}.db ({len(data) // 1024} KiB)", flush=True)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise RuntimeError(f"Failed to download {custom_repo.name}.db: {last_err}")
+    return parse_sync_db_bytes(db_file.read_bytes(), repo=custom_repo.name)
+
+
 def fetch_sync_dbs(cfg: PortmanConfig, *, force: bool = False) -> dict[str, ArchPackage]:
     """Download and parse all configured Arch official sync DBs."""
     db_cache = cfg.cache_dir / "sync"
