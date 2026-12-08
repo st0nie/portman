@@ -125,6 +125,52 @@ class TestAlpmHooksParity(unittest.TestCase):
         finally:
             os.environ.pop("REPLACING_VERSIONS", None)
 
+    def test_mkinitcpio_extramodules_trailing_slash_and_pacman_shim(self) -> None:
+        from portman.pacman_shim import run_pacman_shim
+
+        out_log = self.root / "mkinit.txt"
+        (self.cfg.alpm_hooks_dir / "90-mkinitcpio-install.hook").write_text(
+            "[Trigger]\n"
+            "Type = Path\n"
+            "Operation = Install\n"
+            "Target = usr/lib/modules/*/extramodules/\n"
+            "Target = usr/lib/modules/*/vmlinuz\n"
+            "[Action]\n"
+            "When = PostTransaction\n"
+            "NeedsTargets\n"
+            f"Exec = /bin/sh -c 'cat > {out_log}'\n",
+            encoding="utf-8",
+        )
+        cpv = f"arch/linux-0.7.3.7_p1-r1000"
+        d = self.cfg.vdb_dir / cpv
+        d.mkdir(parents=True)
+        (d / "ARCH_PKGNAME").write_text("linux\n", encoding="utf-8")
+        (d / "ARCH_VER").write_text("7.3.7.arch1-1\n", encoding="utf-8")
+        (d / "CONTENTS").write_text(
+            "dir /usr/lib/modules/7.3.7-arch1-1/extramodules\n"
+            "obj /usr/lib/modules/7.3.7-arch1-1/vmlinuz deadbeef 1234\n",
+            encoding="utf-8",
+        )
+
+        tx = self.root / "tx_mk.jsonl"
+        run_alpm_hooks_for_cpv(self.cfg, cpv, "postinst", tx_file=tx)
+        executed, rc = flush_alpm_transaction(self.cfg, tx)
+        self.assertEqual(rc, 0)
+        self.assertEqual(executed, ["90-mkinitcpio-install.hook"])
+        self.assertEqual(
+            out_log.read_text(encoding="utf-8").splitlines(),
+            [
+                "usr/lib/modules/7.3.7-arch1-1/extramodules/",
+                "usr/lib/modules/7.3.7-arch1-1/vmlinuz",
+            ],
+        )
+
+        # Verify read-only pacman -Qoq / -Q work via Portage VDB while -S is refused
+        self.assertEqual(run_pacman_shim(self.cfg, ["-Qoq", "--", "/usr/lib/modules/7.3.7-arch1-1/vmlinuz"]), 0)
+        self.assertEqual(run_pacman_shim(self.cfg, ["-Qoq", "--", "/boot/vmlinuz-linux"]), 1)
+        self.assertEqual(run_pacman_shim(self.cfg, ["-Q", "linux"]), 0)
+        self.assertEqual(run_pacman_shim(self.cfg, ["-S", "vim"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

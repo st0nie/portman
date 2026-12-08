@@ -367,20 +367,19 @@ def migrate_from_pacman(cfg: PortmanConfig, *, retire_pacman: bool = False) -> d
     # Configure /etc/portage
     write_portage_config(cfg)
 
-    # Optionally retire pacman binary
+    # Optionally retire pacman binary (installs read-only -Q/-Qo/-Qoq/-Ql/-T VDB shim
+    # so hooks like mkinitcpio keep working, while blocking mutating pacman -S/-R/-U!)
     if retire_pacman:
         pacman_bin = Path("/usr/bin/pacman")
         pacman_bak = Path("/usr/bin/pacman.portman-retired")
         if pacman_bin.is_file() and not pacman_bak.exists():
             pacman_bin.rename(pacman_bak)
-            pacman_bin.write_text(
-                "#!/bin/sh\n"
-                'echo "pacman has been replaced by portman (emerge)." >&2\n'
-                'echo "Use: emerge -av arch/<pkg>  |  emerge -avuDN @world" >&2\n'
-                "exit 1\n",
-                encoding="utf-8",
-            )
-            pacman_bin.chmod(0o755)
+        pacman_bin.write_text(
+            "#!/bin/sh\n"
+            'exec portman _pacman-shim "$@"\n',
+            encoding="utf-8",
+        )
+        pacman_bin.chmod(0o755)
 
     return {
         "migrated_packages": migrated_count,

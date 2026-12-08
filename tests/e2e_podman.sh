@@ -38,12 +38,12 @@ echo "=== [4/8] portman migrate --retire-pacman ==="
 portman migrate --retire-pacman
 portman status
 
-echo "=== Verify pacman is now retired ==="
-if pacman -Q >/dev/null 2>&1; then
-    echo "ERROR: pacman should have been retired!"
+echo "=== Verify pacman mutating ops are retired while read-only -Q/-Qoq works via VDB shim ==="
+if pacman -S jq >/dev/null 2>&1; then
+    echo "ERROR: pacman -S should have been retired!"
     exit 1
 else
-    echo "OK: pacman is retired; system is managed exclusively by emerge/portman."
+    echo "OK: mutating pacman -S is retired; read-only pacman -Qoq /usr/bin/bash => $(pacman -Qoq /usr/bin/bash)"
 fi
 
 echo '=== [5/8] Verify native emerge --sync via portage.sync.modules.portman ==='

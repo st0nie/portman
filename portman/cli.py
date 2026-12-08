@@ -718,6 +718,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg = PortmanConfig.from_env()
         ns = argparse.Namespace(emerge_args=raw_argv[1:])
         return cmd_internal_ensure_aur(cfg, ns)
+    if raw_argv and raw_argv[0] == "_pacman-shim":
+        from portman.pacman_shim import run_pacman_shim
+
+        cfg = PortmanConfig.from_env()
+        return run_pacman_shim(cfg, raw_argv[1:])
 
     cfg = PortmanConfig.from_env()
     parser = build_parser()

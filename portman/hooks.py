@@ -117,7 +117,8 @@ def _match_target(pattern: str, candidate: str) -> bool:
     negated = pattern.startswith("!")
     pat = pattern[1:] if negated else pattern
     if pat.endswith("/"):
-        matched = candidate.startswith(pat) or (candidate + "/").startswith(pat)
+        cand_slash = candidate if candidate.endswith("/") else candidate + "/"
+        matched = fnmatch.fnmatch(cand_slash, pat) or fnmatch.fnmatch(candidate, pat + "*")
     else:
         matched = fnmatch.fnmatch(candidate, pat)
     return not matched if negated else matched
@@ -185,8 +186,17 @@ def _read_vdb_pkg_paths(vdb_pkg_dir: Path) -> tuple[str, list[str]]:
     if contents_file.is_file():
         for line in contents_file.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split()
-            if len(parts) >= 2 and parts[0] in ("obj", "sym", "dir"):
-                paths.append(parts[1].lstrip("/"))
+            if len(parts) < 2:
+                continue
+            kind, raw_path = parts[0], parts[1].lstrip("/")
+            if not raw_path:
+                continue
+            # Per libalpm alpm-hooks(5), directory targets carry a trailing '/'
+            # (required by scripts like /usr/share/libalpm/scripts/mkinitcpio for extramodules/).
+            if kind == "dir":
+                paths.append(raw_path.rstrip("/") + "/")
+            elif kind in ("obj", "sym"):
+                paths.append(raw_path)
     return pkg_name, paths
 
 
@@ -196,7 +206,7 @@ def _read_image_dir_paths(image_dir: Path, arch_pkgname: str) -> tuple[str, list
         for dirpath, dirnames, filenames in os.walk(image_dir):
             dp = Path(dirpath)
             for d in dirnames:
-                paths.append(str((dp / d).relative_to(image_dir)))
+                paths.append(str((dp / d).relative_to(image_dir)).rstrip("/") + "/")
             for f in filenames:
                 paths.append(str((dp / f).relative_to(image_dir)))
     return arch_pkgname, paths
