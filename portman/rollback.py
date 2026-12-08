@@ -143,17 +143,37 @@ def _reconstruct_alpm_desc(
         return sec
 
     # 3. Source-built package (AUR or USE="source"): reconstruct from Portage VDB fields
-    # Extract basic arch/<pn> dependencies from RDEPEND
+    # Extract unconditional arch/<pn> dependencies from RDEPEND (skipping any legacy `flag? ( ... )` blocks)
     rdep_raw = _read_vdb_text(pkg_dir, "RDEPEND")
     deps: list[str] = []
-    for tok in rdep_raw.split():
-        if tok.startswith(("!", "?", "(", ")", "||")) or tok.endswith("?"):
+    tokens = rdep_raw.split()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.endswith("?") and idx + 1 < len(tokens) and tokens[idx + 1] == "(":
+            depth = 0
+            idx += 1
+            while idx < len(tokens):
+                if tokens[idx] == "(":
+                    depth += 1
+                elif tokens[idx] == ")":
+                    depth -= 1
+                    if depth <= 0:
+                        idx += 1
+                        break
+                idx += 1
+            continue
+        idx += 1
+        if tok.startswith(("!", "?", "(", ")", "||")):
             continue
         clean = tok.lstrip("<>=~")
         if clean.startswith(f"{ARCH_CATEGORY}/"):
             dep_atom = clean.split("/", 1)[1]
             # Strip trailing version if present (simple heuristic: keep base name)
             deps.append(dep_atom.split("-0.")[0].split("-1.")[0].split("-2.")[0])
+
+    optdeps_raw = _read_vdb_text(pkg_dir, "ARCH_OPTDEPENDS")
+    optdeps = [line.strip() for line in optdeps_raw.splitlines() if line.strip()]
 
     sec = {
         "NAME": [arch_name],
@@ -169,6 +189,7 @@ def _reconstruct_alpm_desc(
         "LICENSE": _read_vdb_text(pkg_dir, "LICENSE").split(),
         "VALIDATION": ["none"],
         "DEPENDS": list(dict.fromkeys(deps)),
+        "OPTDEPENDS": optdeps,
         "XDATA": ["pkgtype=pkg"],
     }
     if not is_explicit:

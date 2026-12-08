@@ -128,6 +128,7 @@ class TestPkgbuildSupport(unittest.TestCase):
                 'pkgrel=1\n'
                 'pkgdesc="Local test tool --with-flag"\n'
                 'depends=(sh)\n'
+                'optdepends=("bash: interactive shell support")\n'
                 'source=("my-tool.sh")\n'
                 'sha256sums=("SKIP")\n',
                 encoding="utf-8",
@@ -193,6 +194,11 @@ class TestPkgbuildSupport(unittest.TestCase):
             self.assertIn("virtual/arch-sh", ebuild_text)
             self.assertIn("arch/base-devel", ebuild_text)
             self.assertIn('IUSE=""', ebuild_text)
+            self.assertIn('ARCH_OPTDEPENDS=(', ebuild_text)
+            self.assertIn('"bash: interactive shell support"', ebuild_text)
+            self.assertIn('ARCH_OPTFEATURES=(', ebuild_text)
+            self.assertIn('"arch/bash|interactive shell support"', ebuild_text)
+            self.assertNotIn("bash?", ebuild_text)
 
             # Resolve candidates & clone_pkgbuild (both direct & fallback folder name)
             self.assertEqual(

@@ -49,7 +49,8 @@ class TestRollbackToPacman(unittest.TestCase):
             (d3 / "ARCH_PKGNAME").write_text("pfetch\n")
             (d3 / "ARCH_VER").write_text("1.11.0-1\n")
             (d3 / "DESCRIPTION").write_text("Pretty system info\n")
-            (d3 / "RDEPEND").write_text("arch/bash virtual/arch-sh\n")
+            (d3 / "RDEPEND").write_text("arch/bash virtual/arch-sh legacy_flag? ( arch/unused-opt )\n")
+            (d3 / "ARCH_OPTDEPENDS").write_text("pciutils: GPU detection\n")
             (d3 / "CONTENTS").write_text("obj /usr/bin/pfetch 112233 1234\n")
 
             # Mark jq and pfetch as explicit in @world; bash as dependency
@@ -84,6 +85,8 @@ class TestRollbackToPacman(unittest.TestCase):
             self.assertEqual(restored["jq"].reason, 0)  # explicit (@world)
             self.assertEqual(restored["pfetch"].reason, 0)  # explicit (@world)
             self.assertEqual(restored["jq"].depends, ["glibc", "oniguruma"])
+            self.assertEqual(restored["pfetch"].depends, ["bash"])
+            self.assertEqual(restored["pfetch"].optdepends, ["pciutils: GPU detection"])
             self.assertIn("usr/bin/jq", restored["jq"].files)
             self.assertIn("usr/bin/", restored["jq"].files)
 

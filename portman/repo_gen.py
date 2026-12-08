@@ -67,16 +67,29 @@ def _sanitize_license(licenses: list[str]) -> str:
     return " ".join(dict.fromkeys(tokens)) if tokens else "all-rights-reserved"
 
 
-def _optdep_use_flag(optdep: str) -> tuple[str, str] | None:
-    """Parse Arch optdepend `'pkg: description'` -> (use_flag, dep_pkg_str)."""
-    dep_part = optdep.split(":", 1)[0].strip()
+def _parse_optfeature(
+    optdep: str,
+    known_packages: set[str],
+    virtual_providers: dict[str, list[str]],
+) -> tuple[str, str] | None:
+    """Parse Arch optdepend `'pkg: description'` -> `(portage_atom, description)` for Gentoo-style optfeature."""
+    if ":" in optdep:
+        dep_part, desc_part = optdep.split(":", 1)
+        dep_part = dep_part.strip()
+        desc_part = desc_part.strip()
+    else:
+        dep_part = optdep.strip()
+        desc_part = ""
     if not dep_part:
         return None
-    flag = re.sub(r"[^a-z0-9+_-]", "_", dep_part.lower())
-    flag = re.sub(r"^[^a-z0-9]+", "", flag)
-    if not flag:
-        return None
-    return flag, dep_part
+    atom = arch_dep_to_portage_atom(dep_part, known_packages, virtual_providers)
+    if not atom:
+        # Optional dep may live in AUR or an unconfigured overlay; still format cleanly as arch/<pn>
+        base_name = re.split(r"[<>=]", dep_part, maxsplit=1)[0].strip()
+        if not base_name:
+            return None
+        atom = f"{ARCH_CATEGORY}/{arch_pkg_to_pn(base_name)}"
+    return atom, desc_part
 
 
 def compute_pkg_deps(
@@ -85,11 +98,17 @@ def compute_pkg_deps(
     virtual_providers: dict[str, list[str]],
     *,
     is_official_bin: bool | None = None,
-) -> tuple[str, str, str, list[str]]:
-    """Compute (RDEPEND, BDEPEND, IUSE, optdep_flags) strings for an ArchPackage."""
+) -> tuple[str, str, str, list[tuple[str, str]]]:
+    """Compute `(RDEPEND, BDEPEND, IUSE, optfeatures)` for an ArchPackage.
+
+    Arch `optdepends` are mapped to Gentoo-style `optfeature` notices in `pkg_postinst`
+    rather than `IUSE`, matching Gentoo's `optfeature.eclass` semantics and preventing
+    spurious `emerge -N` reinstalls whenever upstream tweaks optional dependencies.
+    """
     rdeps: list[str] = []
     bdeps: list[str] = []
     iuse_flags: list[str] = []
+    optfeatures: list[tuple[str, str]] = []
 
     self_pn = arch_pkg_to_pn(pkg.name)
     self_atom = f"{ARCH_CATEGORY}/{self_pn}"
@@ -125,16 +144,16 @@ def compute_pkg_deps(
                 continue
             rdeps.append(atom)
 
-    # Map optdepends to USE flags (disabled by default so official binary cache hits!)
+    # Map Arch optdepends -> Gentoo-style optfeature entries (displayed via elog in pkg_postinst)
+    seen_opt_atoms: set[str] = set()
     for opt in pkg.optdepends:
-        parsed = _optdep_use_flag(opt)
+        parsed = _parse_optfeature(opt, known_packages, virtual_providers)
         if not parsed:
             continue
-        flag, dep_str = parsed
-        atom = arch_dep_to_portage_atom(dep_str, known_packages, virtual_providers)
-        if atom and atom != self_atom and flag not in iuse_flags:
-            iuse_flags.append(flag)
-            rdeps.append(f"{flag}? ( {atom} )")
+        atom, desc_part = parsed
+        if atom != self_atom and atom not in seen_opt_atoms:
+            seen_opt_atoms.add(atom)
+            optfeatures.append((atom, desc_part))
 
     for mdep in pkg.makedepends:
         atom = arch_dep_to_portage_atom(mdep, known_packages, virtual_providers)
@@ -148,7 +167,7 @@ def compute_pkg_deps(
     if is_official_bin is None:
         is_official_bin = pkg.repo != "aur" and bool(pkg.filename)
     if is_official_bin:
-        iuse_flags = ["source"] + [f for f in iuse_flags if f != "source"]
+        iuse_flags = ["source"]
 
     rdepend_str = " ".join(dict.fromkeys(rdeps))
     bdeps_unique = " ".join(dict.fromkeys(bdeps))
@@ -157,7 +176,7 @@ def compute_pkg_deps(
     else:
         bdepend_str = bdeps_unique
     iuse_str = " ".join(iuse_flags)
-    return rdepend_str, bdepend_str, iuse_str, iuse_flags
+    return rdepend_str, bdepend_str, iuse_str, optfeatures
 
 
 def _render_ebuild_and_cache(
@@ -166,6 +185,7 @@ def _render_ebuild_and_cache(
     bdepend: str,
     iuse: str,
     eclass_md5: str,
+    optfeatures: list[tuple[str, str]] | None = None,
 ) -> tuple[str, str, bytes, bytes]:
     """Return (pn, pvr, ebuild_bytes, md5_cache_bytes)."""
     pn = arch_pkg_to_pn(pkg.name)
@@ -181,6 +201,16 @@ def _render_ebuild_and_cache(
             f'ARCH_SHA256="{_escape_bash(pkg.sha256sum)}"\n'
         )
 
+    opt_meta = ""
+    if pkg.optdepends:
+        raw_lines = "\n".join(f'\t"{_escape_bash(o)}"' for o in pkg.optdepends)
+        opt_meta += f"ARCH_OPTDEPENDS=(\n{raw_lines}\n)\n"
+    if optfeatures:
+        feat_lines = "\n".join(
+            f'\t"{_escape_bash(atom)}|{_escape_bash(fdesc)}"' for atom, fdesc in optfeatures
+        )
+        opt_meta += f"ARCH_OPTFEATURES=(\n{feat_lines}\n)\n"
+
     ebuild_text = (
         f"# Auto-generated by portman from Arch ({pkg.repo})\n"
         f"EAPI=8\n"
@@ -189,7 +219,8 @@ def _render_ebuild_and_cache(
         f'ARCH_PKGBASE="{_escape_bash(pkg.base)}"\n'
         f'ARCH_VER="{_escape_bash(pkg.version)}"\n'
         f'ARCH_REPO="{_escape_bash(pkg.repo)}"\n'
-        f"{bin_meta}\n"
+        f"{bin_meta}"
+        f"{opt_meta}\n"
         f'DESCRIPTION="{desc}"\n'
         f'HOMEPAGE="{homepage}"\n'
         f'LICENSE="{lic}"\n'
@@ -407,9 +438,9 @@ def generate_arch_repo(
     index_records: dict[str, dict] = {}
 
     for pkg in official_pkgs.values():
-        rdepend, bdepend, iuse, _ = compute_pkg_deps(pkg, known_packages, virtual_providers)
+        rdepend, bdepend, iuse, optfeatures = compute_pkg_deps(pkg, known_packages, virtual_providers)
         pn, pvr, eb_bytes, cache_bytes = _render_ebuild_and_cache(
-            pkg, rdepend, bdepend, iuse, eclass_md5
+            pkg, rdepend, bdepend, iuse, eclass_md5, optfeatures=optfeatures
         )
         pf = f"{pn}-{pvr}"
         cpv = f"{ARCH_CATEGORY}/{pf}"
@@ -653,11 +684,11 @@ def generate_custom_repo_overlay(
     live_pfs: set[str] = set()
     count = 0
     for pkg in repo_pkgs.values():
-        rdepend, bdepend, iuse, _ = compute_pkg_deps(
+        rdepend, bdepend, iuse, optfeatures = compute_pkg_deps(
             pkg, known_packages, virtual_providers, is_official_bin=is_binary_repo
         )
         pn, pvr, eb_bytes, cache_bytes = _render_ebuild_and_cache(
-            pkg, rdepend, bdepend, iuse, eclass_md5
+            pkg, rdepend, bdepend, iuse, eclass_md5, optfeatures=optfeatures
         )
         pf = f"{pn}-{pvr}"
         live_pfs.add(pf)
@@ -728,9 +759,9 @@ def generate_aur_overlay(
 
     count = 0
     for pkg in aur_pkgs.values():
-        rdepend, bdepend, iuse, _ = compute_pkg_deps(pkg, known_packages, virtual_providers)
+        rdepend, bdepend, iuse, optfeatures = compute_pkg_deps(pkg, known_packages, virtual_providers)
         pn, pvr, eb_bytes, cache_bytes = _render_ebuild_and_cache(
-            pkg, rdepend, bdepend, iuse, eclass_md5
+            pkg, rdepend, bdepend, iuse, eclass_md5, optfeatures=optfeatures
         )
         pf = f"{pn}-{pvr}"
         _write_if_changed(aur_dir / ARCH_CATEGORY / pn / f"{pf}.ebuild", eb_bytes)

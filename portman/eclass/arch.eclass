@@ -220,6 +220,9 @@ arch_src_install() {
 		printf '%s\n' "${ARCH_PKGNAME:-${PN}}" > "${PORTAGE_BUILDDIR}/build-info/ARCH_PKGNAME"
 		printf '%s\n' "${ARCH_PKGBASE:-${ARCH_PKGNAME:-${PN}}}" > "${PORTAGE_BUILDDIR}/build-info/ARCH_PKGBASE"
 		printf '%s\n' "${ARCH_VER:-${PVR}}" > "${PORTAGE_BUILDDIR}/build-info/ARCH_VER"
+		if [[ ${#ARCH_OPTDEPENDS[@]} -gt 0 ]]; then
+			printf '%s\n' "${ARCH_OPTDEPENDS[@]}" > "${PORTAGE_BUILDDIR}/build-info/ARCH_OPTDEPENDS"
+		fi
 	fi
 
 	if _arch_is_binpkg; then
@@ -274,6 +277,26 @@ arch_src_install() {
 	rm -f "${ED%/}"/.{PKGINFO,BUILDINFO,MTREE,INSTALL,CHANGELOG} 2>/dev/null || true
 }
 
+_arch_print_optfeatures() {
+	[[ ${#ARCH_OPTFEATURES[@]} -gt 0 ]] || return 0
+	elog "Optional features for ${CATEGORY}/${PN}:"
+	local entry atom desc status
+	for entry in "${ARCH_OPTFEATURES[@]}"; do
+		atom="${entry%%|*}"
+		desc="${entry#*|}"
+		if has_version "${atom}" 2>/dev/null; then
+			status="installed"
+		else
+			status="not installed"
+		fi
+		if [[ -n "${desc}" && "${desc}" != "${entry}" ]]; then
+			elog "  For ${desc}: ${atom} [${status}]"
+		else
+			elog "  ${atom} [${status}]"
+		fi
+	done
+}
+
 arch_pkg_postinst() {
 	if [[ -f "${T}/arch.install" ]]; then
 		local hook_fn="post_install"
@@ -282,6 +305,7 @@ arch_pkg_postinst() {
 		# Arch .INSTALL scriptlets expect cwd=/ (e.g. `etc/shells`) per libalpm convention
 		bash -c "cd / && source '${T}/arch.install' && if declare -F ${hook_fn} >/dev/null; then ${hook_fn} '${ARCH_VER:-}'; fi" || true
 	fi
+	_arch_print_optfeatures
 }
 
 fi
