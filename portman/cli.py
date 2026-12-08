@@ -25,6 +25,7 @@ from portman.hooks import (
     run_arch_install_script,
 )
 from portman.migrate import migrate_from_pacman
+from portman.rollback import rollback_to_pacman
 from portman.repo_gen import (
     generate_arch_repo,
     generate_aur_overlay,
@@ -157,6 +158,22 @@ def cmd_migrate(cfg: PortmanConfig, args: argparse.Namespace) -> int:
     )
     if args.retire_pacman:
         print("[portman] pacman has been retired (/usr/bin/pacman.portman-retired).", flush=True)
+    return 0
+
+
+def cmd_rollback(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    print(f"[portman] Exporting Portage VDB ({cfg.vdb_dir}) -> pacman local DB ({cfg.pacman_local_dir})...", flush=True)
+    stats = rollback_to_pacman(cfg, purge=args.purge)
+    print(
+        f"[portman] Rollback to pacman complete:\n"
+        f"  • Exported packages : {stats['exported_packages']}\n"
+        f"  • Explicit packages : {stats['explicit_packages']}\n"
+        f"  • /usr/bin/pacman   : {stats['pacman_binary']}\n"
+        f"  • Previous DB backup: {stats['backup_local_db'] or '(none)'}\n"
+        f"  • Purged portman    : {stats['purged']}",
+        flush=True,
+    )
+    print("[portman] You can now run `pacman -Dk` and `pacman -Qk` to verify database integrity.", flush=True)
     return 0
 
 
@@ -628,9 +645,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     # migrate
     pm = sub.add_parser("migrate", help="Migrate /var/lib/pacman/local into Portage VDB + @world")
-    pm.add_argument("--retire-pacman", action="store_true", help="Replace /usr/bin/pacman with portman notice")
+    pm.add_argument("--retire-pacman", action="store_true", help="Replace /usr/bin/pacman with read-only VDB shim")
     pm.add_argument("--skip-sync", action="store_true", help="Do not auto-run sync before migrating")
     pm.set_defaults(handler=cmd_migrate)
+
+    # rollback (migrate back to pacman at any time!)
+    prb = sub.add_parser("rollback", help="Migrate cleanly from Portage VDB back to native pacman")
+    prb.add_argument(
+        "--purge",
+        action="store_true",
+        help="Also remove /etc/portage, /var/db/pkg, /var/db/repos, and /opt/portman after restoring pacman",
+    )
+    prb.set_defaults(handler=cmd_rollback)
 
     # binhost
     pb = sub.add_parser("binhost", help="Run local HTTP Arch->GPKG binary cache server")

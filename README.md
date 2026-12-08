@@ -8,8 +8,20 @@ Run **Gentoo Portage (`emerge`)** natively on **Arch Linux** — replacing `pacm
 # Install isolated Portage 3.0.83 runtime + portman, sync Arch repos & migrate VDB
 curl -fsSL https://raw.githubusercontent.com/st0nie/portman/main/install.sh | sudo bash
 
-# Or install and immediately retire /usr/bin/pacman:
+# Or install and immediately retire /usr/bin/pacman (replaces it with a read-only VDB query shim):
 curl -fsSL https://raw.githubusercontent.com/st0nie/portman/main/install.sh | sudo bash -s -- --retire-pacman
+```
+
+### Safe Rollback / One-Click Uninstall (Back to `pacman` Anytime)
+
+Changed your mind? `portman` supports **lossless migration back to `pacman`** — every package you installed or upgraded via `emerge` is exported back into `/var/lib/pacman/local`, `/usr/bin/pacman` is restored, and `pacman -Dk` verifies database integrity:
+
+```bash
+# Option 1: Export VDB back to pacman & completely uninstall portman + Portage
+curl -fsSL https://raw.githubusercontent.com/st0nie/portman/main/uninstall.sh | sudo bash
+
+# Option 2: Just roll back to pacman while keeping portman installed
+sudo portman rollback
 ```
 
 > [!IMPORTANT]

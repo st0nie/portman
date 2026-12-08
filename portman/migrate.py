@@ -316,6 +316,12 @@ def migrate_from_pacman(cfg: PortmanConfig, *, retire_pacman: bool = False) -> d
             (cfg.vdb_dir / ARCH_CATEGORY / f"{pn}-{pvr}" / "NEEDED.ELF.2").write_text(
                 needed_elf2, encoding="utf-8"
             )
+        # Preserve original pacman `desc` for 100% lossless `portman rollback`
+        orig_desc = cfg.pacman_local_dir / f"{pkg.name}-{pkg.version}" / "desc"
+        if orig_desc.is_file():
+            (cfg.vdb_dir / ARCH_CATEGORY / f"{pn}-{pvr}" / "ARCH_DESC").write_text(
+                orig_desc.read_text(encoding="utf-8", errors="replace"), encoding="utf-8"
+            )
         migrated_count += 1
 
         # Explicitly installed packages (pacman REASON == 0) belong in @world

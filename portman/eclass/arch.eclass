@@ -214,6 +214,14 @@ arch_src_install() {
 	# Arch packages/PKGBUILDs already manage man/doc compression
 	docompress -x /usr/share/man /usr/share/doc /usr/share/info
 
+	# Persist Arch identity into Portage VDB build-info (used by pacman shim & `portman rollback`)
+	if [[ -n "${PORTAGE_BUILDDIR:-}" ]]; then
+		mkdir -p "${PORTAGE_BUILDDIR}/build-info"
+		printf '%s\n' "${ARCH_PKGNAME:-${PN}}" > "${PORTAGE_BUILDDIR}/build-info/ARCH_PKGNAME"
+		printf '%s\n' "${ARCH_PKGBASE:-${ARCH_PKGNAME:-${PN}}}" > "${PORTAGE_BUILDDIR}/build-info/ARCH_PKGBASE"
+		printf '%s\n' "${ARCH_VER:-${PVR}}" > "${PORTAGE_BUILDDIR}/build-info/ARCH_VER"
+	fi
+
 	if _arch_is_binpkg; then
 		local pkgfile="$(_arch_cached_binpkg)"
 		[[ -f "${pkgfile}" ]] || die "Cached Arch binary package missing: ${pkgfile}"
@@ -221,8 +229,12 @@ arch_src_install() {
 		einfo "Extracting Arch binary package directly into Portage image..."
 		bsdtar --no-same-owner -xpf "${pkgfile}" -C "${ED%/}" || die "bsdtar extraction failed"
 
+		if [[ -f "${ED%/}/.PKGINFO" && -n "${PORTAGE_BUILDDIR:-}" ]]; then
+			cp "${ED%/}/.PKGINFO" "${PORTAGE_BUILDDIR}/build-info/ARCH_PKGINFO" || true
+		fi
 		if [[ -f "${ED%/}/.INSTALL" ]]; then
 			cp "${ED%/}/.INSTALL" "${T}/arch.install" || true
+			[[ -n "${PORTAGE_BUILDDIR:-}" ]] && cp "${ED%/}/.INSTALL" "${PORTAGE_BUILDDIR}/build-info/arch.install" || true
 		fi
 		rm -f "${ED%/}"/.{PKGINFO,BUILDINFO,MTREE,INSTALL,CHANGELOG} 2>/dev/null || true
 		return 0
@@ -256,6 +268,9 @@ arch_src_install() {
 		find "${ED%/}" -type d -empty -delete 2>/dev/null || true
 	fi
 
+	if [[ -f "${T}/arch.install" && -n "${PORTAGE_BUILDDIR:-}" ]]; then
+		cp "${T}/arch.install" "${PORTAGE_BUILDDIR}/build-info/arch.install" || true
+	fi
 	rm -f "${ED%/}"/.{PKGINFO,BUILDINFO,MTREE,INSTALL,CHANGELOG} 2>/dev/null || true
 }
 
