@@ -45,9 +45,9 @@ USE="source" CFLAGS="-O3 -march=native -pipe" emerge -av arch/tree
 # Or permanently in /etc/portage/package.use:
 #   arch/mesa source
 
-# Install an AUR package from ::aur overlay
-portman aur add pfetch
-emerge -av arch/pfetch::aur
+# Install ANY AUR package directly — portman auto-fetches AUR metadata into ::aur on demand!
+emerge -av pfetch
+emerge -av arch/tty-clock::aur
 
 # Choose / pin a virtual package provider (e.g. pipewire-jack over jack2)
 portman provider list jack

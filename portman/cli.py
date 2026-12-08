@@ -366,6 +366,133 @@ def cmd_internal_fetch_pkgbuild(_cfg: PortmanConfig, args: argparse.Namespace) -
     return 0
 
 
+def cmd_internal_ensure_aur(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    """Transparently materialize requested AUR packages into ::aur right before `emerge` runs.
+
+    Lets users run `emerge -av pfetch` or `emerge -av arch/paru::aur` directly
+    without ever needing a separate `portman aur add` step.
+    """
+    raw_args: list[str] = args.emerge_args
+    skip_actions = {
+        "--sync",
+        "-s",
+        "-S",
+        "--search",
+        "--searchdesc",
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "--info",
+        "--depclean",
+        "-c",
+        "--unmerge",
+        "-C",
+        "--prune",
+        "-P",
+        "--config",
+        "--regen",
+        "--metadata",
+        "--resume",
+    }
+    if any(a in skip_actions for a in raw_args):
+        return 0
+
+    idx_file = cfg.state_dir / "arch_index.json"
+    if not idx_file.is_file():
+        return 0
+
+    candidates: list[str] = []
+    skip_next = False
+    opts_taking_val = {
+        "--root",
+        "--sysroot",
+        "--config-root",
+        "--jobs",
+        "-j",
+        "--load-average",
+        "-l",
+        "--backtrack",
+        "--usepkg-exclude",
+        "--buildpkg-exclude",
+        "--exclude",
+        "--rebuilt-binaries-timestamp",
+        "--color",
+        "--columns",
+        "--with-bdeps",
+        "--complete-graph",
+        "--autounmask",
+        "--binpkg-respect-use",
+    }
+
+    for tok in raw_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in opts_taking_val:
+            skip_next = True
+            continue
+        if not tok or tok.startswith("-") or tok.startswith("@"):
+            continue
+        if tok.startswith("virtual/"):
+            continue
+
+        atom = tok.lstrip("!<>=~")
+        force_aur = atom.endswith("::aur")
+        if "::" in atom:
+            atom_base, repo_part = atom.rsplit("::", 1)
+            if repo_part != "aur":
+                continue
+        else:
+            atom_base = atom
+
+        # Strip :slot
+        if ":" in atom_base:
+            atom_base = atom_base.split(":", 1)[0]
+
+        if "/" in atom_base:
+            cat, name = atom_base.split("/", 1)
+            if cat != "arch":
+                continue
+        else:
+            name = atom_base
+
+        if not name:
+            continue
+
+        from portman.version import arch_pkg_to_pn
+
+        pn = arch_pkg_to_pn(name)
+        in_arch = (cfg.arch_repo_dir / "arch" / pn).is_dir()
+        in_aur = (cfg.aur_repo_dir / "arch" / pn).is_dir()
+
+        if force_aur:
+            if not in_aur:
+                candidates.append(name)
+        elif not in_arch and not in_aur:
+            candidates.append(name)
+
+    if not candidates:
+        return 0
+
+    vp_file = cfg.state_dir / "virtual_providers.json"
+    official_names = {rec["arch_name"] for rec in json.loads(idx_file.read_text()).values()}
+    official_provides = set(json.loads(vp_file.read_text()).keys()) if vp_file.is_file() else set()
+
+    try:
+        aur_pkgs = fetch_aur_rpc_recursive(candidates, official_names, official_provides)
+        if aur_pkgs:
+            count = generate_aur_overlay(cfg, aur_pkgs)
+            print(
+                f"[portman] Auto-fetched {count} AUR package(s) into ::aur ({', '.join(sorted(aur_pkgs))})",
+                flush=True,
+            )
+    except Exception:
+        # Never block emerge on transient AUR RPC errors; let Portage report normally
+        pass
+    return 0
+
+
 def cmd_internal_scan_elf(_cfg: PortmanConfig, args: argparse.Namespace) -> int:
     from portman.elfscan import scan_image_dir_to_needed_elf2
 
@@ -487,11 +614,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    # Fast-path for `/usr/bin/scanelf` shim so flags like `-yRBF` aren't parsed by argparse
+    # Fast-paths so arbitrary flags (`-yRBF`, `-av`, `--oneshot`) aren't parsed by argparse
     if raw_argv and raw_argv[0] == "_scanelf":
         from portman.elfscan import run_scanelf_compat
 
         return run_scanelf_compat(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "_ensure-aur":
+        cfg = PortmanConfig.from_env()
+        ns = argparse.Namespace(emerge_args=raw_argv[1:])
+        return cmd_internal_ensure_aur(cfg, ns)
 
     cfg = PortmanConfig.from_env()
     parser = build_parser()

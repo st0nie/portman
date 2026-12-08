@@ -169,6 +169,9 @@ EOF
 cat > /usr/local/bin/emerge <<EOF
 #!/bin/sh
 export PORTAGE_PYTHON="${PORTMAN_PREFIX}/bin/python3"
+if command -v portman >/dev/null 2>&1; then
+    portman _ensure-aur "\$@" || true
+fi
 TX_FILE="/run/portman-tx-\$\$.jsonl"
 if [ -w /run ]; then
     printf '%s\n' "\$TX_FILE" > /run/portman-active-tx
@@ -211,9 +214,8 @@ cat <<'EOF'
   emerge --sync                       Sync ::arch and ::aur repositories
   emerge -avuDN @world                Rolling upgrade (official binaries)
   emerge -av arch/ripgrep             Install official Arch binary cache
+  emerge -av pfetch                   Install AUR package directly (auto ::aur)
   USE="source" emerge -av arch/tree   Compile official pkg from PKGBUILD
-  portman aur add paru                Add AUR package to ::aur overlay
-  emerge -av arch/paru::aur           Build & install AUR package
   portman provider choose jack        Select virtual package provider
   emerge --depclean                   Clean unused dependencies
   dispatch-conf                       Manage /etc config file updates
