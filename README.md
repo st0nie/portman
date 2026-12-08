@@ -89,8 +89,8 @@ sync-portman-mirrors = https://mirrors.aliyun.com/archlinuxcn/$arch https://repo
 sync-portman-keyring = /usr/share/pacman/keyrings/archlinuxcn.gpg
 sync-portman-verify-sig = yes
 # Optional: PKGBUILD sources when building ::archlinuxcn packages with USE="source"
-# Supports `git-subdir+<monorepo_url>#<subpath>` sparse checkout & per-pkg git URLs (auto-falls back to AUR):
-sync-portman-pkgbuild-uri = git-subdir+https://github.com/archlinuxcn/repo.git#archlinuxcn/$pkgbase https://aur.archlinux.org/$pkgbase.git
+# Supports `git-subdir+<monorepo_url>::<subpath>` sparse checkout & per-pkg git URLs (auto-falls back to AUR):
+sync-portman-pkgbuild-uri = git-subdir+https://github.com/archlinuxcn/repo.git::archlinuxcn/$pkgbase https://aur.archlinux.org/$pkgbase.git
 auto-sync = yes
 ```
 
@@ -103,6 +103,39 @@ emerge -av yay                   # Installs prebuilt binary from ::archlinuxcn (
 ```
 
 The exact same syntax works for `multilib`, `chaotic-aur`, `cachyos`, or your own private Arch repo (supports `$repo` and `$arch` placeholders in `sync-uri`).
+
+## Creating a Local `PKGBUILD` Overlay
+
+Want to maintain your own custom or patched `PKGBUILD`s locally (just like a Gentoo local overlay)? Point `sync-uri` to a `file://` directory in `/etc/portage/repos.conf/local.conf`:
+
+```ini
+[local]
+location = /var/db/repos/local
+priority = 60
+sync-type = portman
+sync-uri = file:///var/db/portman-local
+auto-sync = yes
+```
+
+Put your `PKGBUILD` folders under `/var/db/portman-local/<pkg>/PKGBUILD` (or nested as `<cat>/<pkg>/PKGBUILD`), with any local source files or patches right next to `PKGBUILD`:
+
+```bash
+/var/db/portman-local/
+├── my-tool/
+│   ├── PKGBUILD
+│   └── my-tool.sh
+└── kernel/
+    └── linux-custom/
+        ├── PKGBUILD
+        └── config
+```
+
+Then sync and emerge as usual — with `priority = 60` (`> ::arch 50`), your local `PKGBUILD`s can also cleanly override official or AUR packages:
+
+```bash
+emaint sync -r local     # or `emerge --sync`
+emerge -av my-tool
+```
 
 ## Reproducible Podman E2E Test Suites
 

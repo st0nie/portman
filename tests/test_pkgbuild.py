@@ -5,8 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from portman.archdb import scan_local_pkgbuild_repo
+from portman.config import PortmanConfig
+from portman.repo_gen import generate_custom_repo_overlay
 from portman.source_fetch import (
+    _split_git_subdir_spec,
     _strip_vcs_query,
+    clone_pkgbuild,
     compute_checksum,
     inspect_pkgbuild_metadata,
     parse_source_entry,
@@ -77,6 +82,16 @@ class TestPkgbuildSupport(unittest.TestCase):
             self.assertEqual(meta["checksums"]["b2sums"], ["SKIP", "SKIP", "SKIP"])
 
     def test_custom_repo_pkgbuild_uri_resolution(self) -> None:
+        self.assertEqual(
+            _split_git_subdir_spec("https://github.com/archlinuxcn/repo.git::archlinuxcn/yay"),
+            ("https://github.com/archlinuxcn/repo.git", "archlinuxcn/yay"),
+        )
+        self.assertEqual(
+            _split_git_subdir_spec("https://github.com/archlinuxcn/repo.git#archlinuxcn/yay"),
+            ("https://github.com/archlinuxcn/repo.git", "archlinuxcn/yay"),
+        )
+        self.assertIsNone(_split_git_subdir_spec("https://github.com/archlinuxcn/repo.git"))
+
         with tempfile.TemporaryDirectory() as tmp:
             conf_dir = Path(tmp) / "etc/portage"
             (conf_dir / "repos.conf").mkdir(parents=True)
@@ -85,17 +100,111 @@ class TestPkgbuildSupport(unittest.TestCase):
                 "location = /var/db/repos/archlinuxcn\n"
                 "sync-type = portman\n"
                 "sync-uri = https://mirrors.ustc.edu.cn/archlinuxcn/$arch\n"
-                "sync-portman-pkgbuild-uri = git-subdir+https://github.com/archlinuxcn/repo.git#archlinuxcn/$pkgbase\n",
+                "sync-portman-pkgbuild-uri = git-subdir+https://github.com/archlinuxcn/repo.git::archlinuxcn/$pkgbase\n",
                 encoding="utf-8",
             )
             cands = resolve_pkgbuild_candidates("archlinuxcn", "yay", conf_dir=conf_dir)
             self.assertEqual(
                 cands,
                 [
-                    "git-subdir+https://github.com/archlinuxcn/repo.git#archlinuxcn/yay",
+                    "git-subdir+https://github.com/archlinuxcn/repo.git::archlinuxcn/yay",
                     "https://aur.archlinux.org/yay.git",
                 ],
             )
+
+    def test_local_pkgbuild_overlay_scan_generate_and_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_src = root / "local-pkgbuilds"
+            # 1) Direct `<root>/<pkg>/PKGBUILD` with companion source file
+            p1 = local_src / "my-tool"
+            p1.mkdir(parents=True)
+            (p1 / "my-tool.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            (p1 / "PKGBUILD").write_text(
+                'pkgname=my-tool\n'
+                'pkgver=1.2.3\n'
+                'pkgrel=1\n'
+                'pkgdesc="Local test tool --with-flag"\n'
+                'depends=(sh)\n'
+                'source=("my-tool.sh")\n'
+                'sha256sums=("SKIP")\n',
+                encoding="utf-8",
+            )
+            # 2) Nested `<root>/<cat>/<dir>/PKGBUILD` with split packages & custom folder name
+            p2 = local_src / "utils" / "custom-folder"
+            p2.mkdir(parents=True)
+            (p2 / "PKGBUILD").write_text(
+                'pkgbase=split-demo\n'
+                'pkgname=(split-demo split-demo-doc)\n'
+                'epoch=2\n'
+                'pkgver=0.5\n'
+                'pkgrel=1\n'
+                'pkgdesc="Split demo package"\n',
+                encoding="utf-8",
+            )
+
+            pkgs = scan_local_pkgbuild_repo(local_src, "local")
+            self.assertEqual(sorted(pkgs.keys()), ["my-tool", "split-demo", "split-demo-doc"])
+            self.assertEqual(pkgs["my-tool"].desc, "Local test tool --with-flag")
+            self.assertEqual(pkgs["split-demo-doc"].base, "split-demo")
+            self.assertEqual(pkgs["split-demo"].version, "2:0.5-1")
+
+            # Generate Portage overlay with is_binary_repo=False
+            conf_dir = root / "etc/portage"
+            (conf_dir / "repos.conf").mkdir(parents=True)
+            overlay_dir = root / "var/db/repos/local"
+            (conf_dir / "repos.conf/local.conf").write_text(
+                "[local]\n"
+                f"location = {overlay_dir}\n"
+                "priority = 60\n"
+                "sync-type = portman\n"
+                f"sync-uri = file://{local_src}\n"
+                "auto-sync = yes\n",
+                encoding="utf-8",
+            )
+            cfg = PortmanConfig(
+                arch_repo_dir=root / "var/db/repos/arch",
+                aur_repo_dir=root / "var/db/repos/aur",
+                state_dir=root / "var/lib/portman",
+                cache_dir=root / "var/cache/portman",
+                portage_conf_dir=conf_dir,
+            )
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "arch_index.json").write_text(
+                '{"base-devel": {"arch_name": "base-devel"}, "bash": {"arch_name": "bash"}}',
+                encoding="utf-8",
+            )
+            (cfg.state_dir / "virtual_providers.json").write_text(
+                '{"sh": ["bash"]}',
+                encoding="utf-8",
+            )
+            count = generate_custom_repo_overlay(
+                cfg, "local", pkgs, overlay_dir=overlay_dir, is_binary_repo=False
+            )
+            self.assertEqual(count, 3)
+
+            ebuild_text = (overlay_dir / "arch/my-tool/my-tool-0.1.2.3-r1000.ebuild").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('ARCH_REPO="local"', ebuild_text)
+            self.assertNotIn("ARCH_FILENAME=", ebuild_text)
+            self.assertIn("virtual/arch-sh", ebuild_text)
+            self.assertIn("arch/base-devel", ebuild_text)
+            self.assertIn('IUSE=""', ebuild_text)
+
+            # Resolve candidates & clone_pkgbuild (both direct & fallback folder name)
+            self.assertEqual(
+                resolve_pkgbuild_candidates("local", "my-tool", conf_dir=conf_dir),
+                [f"local-dir+{local_src}"],
+            )
+            dest1 = root / "work1"
+            clone_pkgbuild("local", "my-tool", dest1, cfg=cfg)
+            self.assertTrue((dest1 / "PKGBUILD").is_file())
+            self.assertTrue((dest1 / "my-tool.sh").is_file())
+
+            dest2 = root / "work2"
+            clone_pkgbuild("local", "split-demo", dest2, cfg=cfg)
+            self.assertTrue((dest2 / "PKGBUILD").is_file())
 
 
 if __name__ == "__main__":

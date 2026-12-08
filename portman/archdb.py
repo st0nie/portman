@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import subprocess
+import sys
 import tarfile
 import urllib.parse
 import urllib.request
@@ -179,6 +180,137 @@ def download_bytes(url: str, timeout: int = 60) -> bytes:
     if proc.returncode != 0:
         raise RuntimeError(f"curl failed ({proc.returncode}) for {url}: {proc.stderr.decode(errors='replace').strip()}")
     return proc.stdout
+
+
+def parse_local_pkgbuild_dir(pb_dir: Path, repo_name: str) -> list[ArchPackage]:
+    """Source a local `PKGBUILD` in a clean bash subshell and return ArchPackage(s) (supports split packages)."""
+    pb_file = pb_dir / "PKGBUILD"
+    if not pb_file.is_file():
+        return []
+
+    script = r"""
+set -e
+export CARCH=x86_64
+cd "$1"
+source ./PKGBUILD
+"$3" - "$2" <<'PY' \
+  --pkgname "${pkgname[@]}" \
+  --pkgbase "${pkgbase:-}" \
+  --epoch "${epoch:-}" \
+  --pkgver "${pkgver:-0}" \
+  --pkgrel "${pkgrel:-1}" \
+  --pkgdesc "${pkgdesc:-}" \
+  --url "${url:-}" \
+  --license "${license[@]}" \
+  --groups "${groups[@]}" \
+  --depends "${depends[@]}" \
+  --makedepends "${makedepends[@]}" \
+  --checkdepends "${checkdepends[@]}" \
+  --optdepends "${optdepends[@]}" \
+  --provides "${provides[@]}" \
+  --conflicts "${conflicts[@]}" \
+  --replaces "${replaces[@]}"
+import json, sys
+
+KNOWN_KEYS = {
+    "pkgname", "pkgbase", "epoch", "pkgver", "pkgrel", "pkgdesc", "url",
+    "license", "groups", "depends", "makedepends", "checkdepends",
+    "optdepends", "provides", "conflicts", "replaces",
+}
+args = sys.argv[2:]
+data = {}
+cur = None
+for a in args:
+    if a.startswith("--") and a[2:] in KNOWN_KEYS:
+        cur = a[2:]
+        data[cur] = []
+    elif cur is not None:
+        data[cur].append(a)
+
+names = [x for x in data.get("pkgname", []) if x]
+pkgbase = (data.get("pkgbase") or [""])[0] or (names[0] if names else "")
+epoch = (data.get("epoch") or [""])[0]
+pkgver = (data.get("pkgver") or ["0"])[0]
+pkgrel = (data.get("pkgrel") or ["1"])[0]
+full_ver = f"{epoch}:{pkgver}-{pkgrel}" if epoch else f"{pkgver}-{pkgrel}"
+
+out = []
+for n in names:
+    out.append({
+        "name": n,
+        "base": pkgbase,
+        "version": full_ver,
+        "desc": (data.get("pkgdesc") or [""])[0],
+        "url": (data.get("url") or [""])[0],
+        "licenses": data.get("license", []),
+        "groups": data.get("groups", []),
+        "depends": data.get("depends", []),
+        "makedepends": data.get("makedepends", []),
+        "checkdepends": data.get("checkdepends", []),
+        "optdepends": data.get("optdepends", []),
+        "provides": data.get("provides", []),
+        "conflicts": data.get("conflicts", []),
+        "replaces": data.get("replaces", []),
+    })
+print(json.dumps(out))
+PY
+"""
+    res = subprocess.run(
+        ["bash", "-c", script, "_", str(pb_dir), repo_name, sys.executable],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    items = json.loads(res.stdout)
+    pkgs: list[ArchPackage] = []
+    for it in items:
+        pkgs.append(
+            ArchPackage(
+                name=it["name"],
+                version=it["version"],
+                repo=repo_name,
+                base=it["base"],
+                desc=it["desc"],
+                url=it["url"],
+                licenses=it["licenses"],
+                groups=it["groups"],
+                depends=it["depends"],
+                optdepends=it["optdepends"],
+                makedepends=it["makedepends"],
+                checkdepends=it["checkdepends"],
+                conflicts=it["conflicts"],
+                provides=it["provides"],
+                replaces=it["replaces"],
+            )
+        )
+    return pkgs
+
+
+def scan_local_pkgbuild_repo(root_dir: Path, repo_name: str) -> dict[str, ArchPackage]:
+    """Scan a local directory tree of PKGBUILDs (`<root>/<pkg>/PKGBUILD` or `<root>/<cat>/<pkg>/PKGBUILD`)."""
+    pkgs: dict[str, ArchPackage] = {}
+    if not root_dir.is_dir():
+        return pkgs
+
+    pb_dirs: list[Path] = []
+    for child in sorted(root_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if (child / "PKGBUILD").is_file():
+            pb_dirs.append(child)
+        else:
+            for sub in sorted(child.iterdir()):
+                if sub.is_dir() and not sub.name.startswith(".") and (sub / "PKGBUILD").is_file():
+                    pb_dirs.append(sub)
+
+    for pb_dir in pb_dirs:
+        try:
+            for pkg in parse_local_pkgbuild_dir(pb_dir, repo_name):
+                pkgs[pkg.name] = pkg
+        except Exception as exc:
+            print(f"[portman] warning: failed to parse {pb_dir / 'PKGBUILD'}: {exc}", flush=True)
+    return pkgs
 
 
 def fetch_custom_repo_db(

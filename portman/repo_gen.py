@@ -141,8 +141,8 @@ def compute_pkg_deps(
         if atom and atom != self_atom:
             bdeps.append(atom)
 
-    # Per Arch Linux AUR guidelines, every AUR PKGBUILD implicitly requires `base-devel` at build time.
-    if pkg.repo == "aur" and "base-devel" in known_packages and self_atom != f"{ARCH_CATEGORY}/base-devel":
+    # Per Arch Linux AUR / local PKGBUILD guidelines, source-only PKGBUILDs implicitly require `base-devel`.
+    if not is_official_bin and "base-devel" in known_packages and self_atom != f"{ARCH_CATEGORY}/base-devel":
         bdeps.append(f"{ARCH_CATEGORY}/base-devel")
 
     if is_official_bin is None:
@@ -601,9 +601,11 @@ def generate_custom_repo_overlay(
     repo_name: str,
     repo_pkgs: dict[str, ArchPackage],
     overlay_dir: Path | None = None,
+    *,
+    is_binary_repo: bool = True,
 ) -> int:
-    """Materialize a third-party Arch binary repo declared in `/etc/portage/repos.conf/*.conf`
-    as a Portage overlay inheriting from `::arch`.
+    """Materialize a third-party Arch binary repo OR a local PKGBUILD overlay (`file://...`)
+    declared in `/etc/portage/repos.conf/*.conf` as a Portage overlay inheriting from `::arch`.
     """
     overlay_dir = overlay_dir or (cfg.repos_dir / repo_name)
     (overlay_dir / "profiles").mkdir(parents=True, exist_ok=True)
@@ -652,7 +654,7 @@ def generate_custom_repo_overlay(
     count = 0
     for pkg in repo_pkgs.values():
         rdepend, bdepend, iuse, _ = compute_pkg_deps(
-            pkg, known_packages, virtual_providers, is_official_bin=True
+            pkg, known_packages, virtual_providers, is_official_bin=is_binary_repo
         )
         pn, pvr, eb_bytes, cache_bytes = _render_ebuild_and_cache(
             pkg, rdepend, bdepend, iuse, eclass_md5

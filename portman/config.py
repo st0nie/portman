@@ -45,6 +45,16 @@ class CustomArchRepo:
     verify_sig: bool = True
     pkgbuild_uris: list[str] = field(default_factory=list)
 
+    @property
+    def is_local_pkgbuild_repo(self) -> bool:
+        """True when `sync-uri` points to a local directory of PKGBUILDs (`file:///...`)."""
+        return bool(self.urls) and self.urls[0].startswith("file://")
+
+    @property
+    def local_pkgbuild_root(self) -> Path:
+        raw = self.urls[0]
+        return Path(raw[len("file://") :]) if raw.startswith("file://") else Path(raw)
+
     def db_url(self, mirror: str, arch: str) -> str:
         base = mirror.replace("$repo", self.name).replace("$arch", arch).rstrip("/")
         return f"{base}/{self.name}.db"

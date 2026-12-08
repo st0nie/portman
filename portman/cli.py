@@ -15,6 +15,7 @@ from portman.archdb import (
     fetch_custom_repo_db,
     fetch_sync_dbs,
     read_local_pacman_db,
+    scan_local_pkgbuild_repo,
 )
 from portman.binhost import serve_binhost
 from portman.config import PortmanConfig, load_custom_repos
@@ -37,21 +38,38 @@ from portman.repo_gen import (
 from portman.source_fetch import fetch_and_unpack_pkgbuild
 
 
+def _sync_one_custom_repo(cfg: PortmanConfig, crepo: object, *, force: bool) -> int:
+    if crepo.is_local_pkgbuild_repo:
+        print(
+            f"[portman] Scanning local PKGBUILD overlay '{crepo.name}' ({crepo.local_pkgbuild_root})...",
+            flush=True,
+        )
+        rpkgs = scan_local_pkgbuild_repo(crepo.local_pkgbuild_root, crepo.name)
+        count = generate_custom_repo_overlay(
+            cfg, crepo.name, rpkgs, overlay_dir=crepo.location, is_binary_repo=False
+        )
+    else:
+        print(f"[portman] Syncing custom Arch repo '{crepo.name}'...", flush=True)
+        rpkgs = fetch_custom_repo_db(cfg, crepo, force=force)
+        count = generate_custom_repo_overlay(
+            cfg, crepo.name, rpkgs, overlay_dir=crepo.location, is_binary_repo=True
+        )
+    print(
+        f"[portman] Generated ::{crepo.name} overlay ({count} packages) at {crepo.location}",
+        flush=True,
+    )
+    return count
+
+
 def cmd_sync(cfg: PortmanConfig, args: argparse.Namespace) -> int:
-    # Single custom repo sync (invoked by `emerge --sync` for e.g. ::archlinuxcn)
+    # Single custom repo sync (invoked by `emerge --sync` for e.g. ::archlinuxcn or ::local)
     if args.repo:
         custom_repos = load_custom_repos(cfg.portage_conf_dir)
         crepo = custom_repos.get(args.repo)
         if crepo is None:
             print(f"[portman] Unknown custom repo: {args.repo}", file=sys.stderr)
             return 1
-        print(f"[portman] Syncing custom Arch repo '{crepo.name}'...", flush=True)
-        rpkgs = fetch_custom_repo_db(cfg, crepo, force=not args.no_download)
-        count = generate_custom_repo_overlay(cfg, crepo.name, rpkgs, overlay_dir=crepo.location)
-        print(
-            f"[portman] Generated ::{crepo.name} overlay ({count} packages) at {crepo.location}",
-            flush=True,
-        )
+        _sync_one_custom_repo(cfg, crepo, force=not args.no_download)
         return 0
 
     official_pkgs = None
@@ -69,16 +87,10 @@ def cmd_sync(cfg: PortmanConfig, args: argparse.Namespace) -> int:
             flush=True,
         )
 
-        # Sync configured third-party Arch binary overlays unless --arch-only
+        # Sync configured third-party Arch binary & local PKGBUILD overlays unless --arch-only
         if not args.arch_only:
             for crepo in load_custom_repos(cfg.portage_conf_dir).values():
-                print(f"[portman] Syncing custom Arch repo '{crepo.name}'...", flush=True)
-                rpkgs = fetch_custom_repo_db(cfg, crepo, force=not args.no_download)
-                rcount = generate_custom_repo_overlay(cfg, crepo.name, rpkgs, overlay_dir=crepo.location)
-                print(
-                    f"[portman] Generated ::{crepo.name} overlay ({rcount} packages) at {crepo.location}",
-                    flush=True,
-                )
+                _sync_one_custom_repo(cfg, crepo, force=not args.no_download)
 
     if args.aur_full:
         print("[portman] Syncing full AUR metadata dump (packages-meta-ext-v1.json.gz)...", flush=True)

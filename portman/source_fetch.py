@@ -89,6 +89,55 @@ def _clone_git_subdir(repo_url: str, subdir: str, dest: Path) -> None:
         shutil.copytree(sub_path, dest)
 
 
+def _split_git_subdir_spec(spec: str) -> tuple[str, str] | None:
+    """Split `git-subdir+` payload into `(repo_url, subdir)`.
+
+    Prefers `::` (e.g. `https://github.com/archlinuxcn/repo.git::archlinuxcn/yay`),
+    with `#` accepted as a fallback separator.
+    """
+    if "::" in spec:
+        repo_url, subdir = spec.rsplit("::", 1)
+        return repo_url, subdir
+    if "#" in spec:
+        repo_url, subdir = spec.split("#", 1)
+        return repo_url, subdir
+    return None
+
+
+def _find_local_pkgbuild_dir(root_dir: Path, pkgbase: str) -> Path | None:
+    """Locate `<root>/<pkgbase>/PKGBUILD` or `<root>/*/<pkgbase>/PKGBUILD`,
+    falling back to scanning `PKGBUILD` metadata if the folder name differs from `pkgbase`."""
+    direct = root_dir / pkgbase
+    if (direct / "PKGBUILD").is_file():
+        return direct
+    if not root_dir.is_dir():
+        return None
+    candidates: list[Path] = []
+    for child in sorted(root_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if (child / "PKGBUILD").is_file():
+            candidates.append(child)
+            continue
+        sub = child / pkgbase
+        if (sub / "PKGBUILD").is_file():
+            return sub
+        for nested in sorted(child.iterdir()):
+            if nested.is_dir() and not nested.name.startswith(".") and (nested / "PKGBUILD").is_file():
+                candidates.append(nested)
+    # Fallback: match by parsed pkgbase / pkgname when directory name differs
+    from portman.archdb import parse_local_pkgbuild_dir
+
+    for pb_dir in candidates:
+        try:
+            for pkg in parse_local_pkgbuild_dir(pb_dir, "local"):
+                if pkg.base == pkgbase or pkg.name == pkgbase:
+                    return pb_dir
+        except Exception:
+            continue
+    return None
+
+
 def resolve_pkgbuild_candidates(
     repo: str, pkgbase: str, conf_dir: Path = Path("/etc/portage")
 ) -> list[str]:
@@ -96,9 +145,9 @@ def resolve_pkgbuild_candidates(
 
     Supports:
     - `aur` -> AUR git repo
-    - Third-party repos configured in `/etc/portage/repos.conf/*.conf` ->
-      `sync-portman-pkgbuild-uri` entries (supporting `$pkgbase`, `$repo`, and
-      `git-subdir+<url>#<subpath>` monorepo sparse checkouts) + automatic AUR fallback
+    - Local PKGBUILD overlay (`sync-uri = file:///path/to/pkgbuilds`) -> local directory copy
+    - Third-party binary repos -> `sync-portman-pkgbuild-uri` (`git-subdir+<url>::<subpath>`
+      or per-pkg git URL) + automatic AUR fallback
     - Official Arch repos (`core`, `extra`, `multilib`) -> Arch GitLab packaging
     """
     if repo == "aur":
@@ -107,6 +156,8 @@ def resolve_pkgbuild_candidates(
     custom_repos = load_custom_repos(conf_dir)
     if repo in custom_repos:
         crepo = custom_repos[repo]
+        if crepo.is_local_pkgbuild_repo:
+            return [f"local-dir+{crepo.local_pkgbuild_root}"]
         uris: list[str] = []
         for tmpl in crepo.pkgbuild_uris:
             expanded = tmpl.replace("$pkgbase", pkgbase).replace("$repo", repo)
@@ -134,7 +185,7 @@ def clone_pkgbuild(
     arch_ver: str = "",
     cfg: PortmanConfig | None = None,
 ) -> None:
-    """Clone PKGBUILD from AUR, third-party `sync-portman-pkgbuild-uri`, or Arch GitLab."""
+    """Clone or copy PKGBUILD from local overlay, AUR, third-party `sync-portman-pkgbuild-uri`, or Arch GitLab."""
     if dest.exists():
         shutil.rmtree(dest)
 
@@ -144,13 +195,24 @@ def clone_pkgbuild(
 
     last_err: Exception | None = None
     for url in urls:
-        # Handle monorepo subdirectory sparse-checkout: `git-subdir+<repo_url>#<subdir>`
+        # Handle local PKGBUILD overlay directory (`sync-uri = file:///...`)
+        if url.startswith("local-dir+"):
+            root_dir = Path(url[len("local-dir+") :])
+            src_pb_dir = _find_local_pkgbuild_dir(root_dir, pkgbase)
+            if src_pb_dir is None:
+                last_err = RuntimeError(f"PKGBUILD for {pkgbase} not found under {root_dir}")
+                continue
+            shutil.copytree(src_pb_dir, dest)
+            return
+
+        # Handle monorepo subdirectory sparse-checkout: `git-subdir+<repo_url>::<subdir>`
         if url.startswith("git-subdir+"):
             spec = url[len("git-subdir+") :]
-            if "#" not in spec:
-                last_err = RuntimeError(f"Invalid git-subdir+ URI (missing #subpath): {url}")
+            split_res = _split_git_subdir_spec(spec)
+            if split_res is None:
+                last_err = RuntimeError(f"Invalid git-subdir+ URI (missing ::subpath): {url}")
                 continue
-            repo_url, subdir = spec.split("#", 1)
+            repo_url, subdir = split_res
             try:
                 _clone_git_subdir(repo_url, subdir, dest)
                 return
