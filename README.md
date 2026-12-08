@@ -121,9 +121,11 @@ emerge -av yay                   # Installs prebuilt binary from ::archlinuxcn (
 
 The exact same syntax works for `multilib`, `chaotic-aur`, `cachyos`, or your own private Arch repo (supports `$repo` and `$arch` placeholders in `sync-uri`).
 
-## Creating a Local `PKGBUILD` Overlay
+## Creating Local or Online Git `PKGBUILD` Overlays
 
-Want to maintain your own custom or patched `PKGBUILD`s locally (just like a Gentoo local overlay)? Point `sync-uri` to a `file://` directory in `/etc/portage/repos.conf/local.conf`:
+Want to maintain your own custom or patched `PKGBUILD`s (locally or in a GitHub/GitLab repo, just like a Gentoo overlay)? Declare it in `/etc/portage/repos.conf/<name>.conf`:
+
+**Local `PKGBUILD` overlay** (`/etc/portage/repos.conf/local.conf`):
 
 ```ini
 [local]
@@ -134,7 +136,21 @@ sync-uri = file:///var/db/portman-local
 auto-sync = yes
 ```
 
-Put your `PKGBUILD` folders under `/var/db/portman-local/<pkg>/PKGBUILD` (or nested as `<cat>/<pkg>/PKGBUILD`), with any local source files or patches right next to `PKGBUILD`:
+**Online Git `PKGBUILD` overlay** (`/etc/portage/repos.conf/my-overlay.conf`):
+
+```ini
+[my-overlay]
+location = /var/db/repos/my-overlay
+priority = 55
+sync-type = portman
+sync-uri = git+https://github.com/alice/my-pkgbuilds.git
+# Optional: pin branch or scan a subdirectory (also supports `git+<url>::<subdir>`)
+# sync-portman-branch = main
+# sync-portman-subdir = packages
+auto-sync = yes
+```
+
+Put your `PKGBUILD` folders at `<root>/<pkg>/PKGBUILD` (or nested as `<root>/<cat>/<pkg>/PKGBUILD`), with any local source files or patches right next to `PKGBUILD`:
 
 ```bash
 /var/db/portman-local/
@@ -147,10 +163,10 @@ Put your `PKGBUILD` folders under `/var/db/portman-local/<pkg>/PKGBUILD` (or nes
         └── config
 ```
 
-Then sync and emerge as usual — with `priority = 60` (`> ::arch 50`), your local `PKGBUILD`s can also cleanly override official or AUR packages:
+Then sync and emerge as usual — with `priority > 50` (`::arch`), your overlay `PKGBUILD`s can also cleanly override official or AUR packages:
 
 ```bash
-emaint sync -r local     # or `emerge --sync`
+emaint sync -r my-overlay   # or `emerge --sync`
 emerge -av my-tool
 ```
 

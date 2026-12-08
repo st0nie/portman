@@ -33,6 +33,8 @@ module_spec = {
                 "sync-portman-keyring",
                 "sync-portman-verify-sig",
                 "sync-portman-pkgbuild-uri",
+                "sync-portman-branch",
+                "sync-portman-subdir",
             ),
         },
     },

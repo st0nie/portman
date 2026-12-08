@@ -313,6 +313,60 @@ def scan_local_pkgbuild_repo(root_dir: Path, repo_name: str) -> dict[str, ArchPa
     return pkgs
 
 
+def sync_git_pkgbuild_repo(
+    cfg: PortmanConfig, custom_repo: Any, *, force: bool = True
+) -> dict[str, ArchPackage]:
+    """Clone or shallow-update an online Git PKGBUILD overlay into `/var/cache/portman/overlays/<name>`
+    and scan its `PKGBUILD`s (supports `sync-portman-branch` and `sync-portman-subdir` / `::subdir`)."""
+    checkout_dir: Path = custom_repo.git_checkout_dir(cfg.cache_dir)
+    git_url, _subdir = custom_repo.git_pkgbuild_url_and_subdir
+    branch: str = getattr(custom_repo, "branch", "") or ""
+
+    checkout_dir.parent.mkdir(parents=True, exist_ok=True)
+    if force or not (checkout_dir / ".git").exists():
+        if (checkout_dir / ".git").exists():
+            # Keep origin URL in sync if user edited repos.conf
+            cur_url = subprocess.run(
+                ["git", "-C", str(checkout_dir), "remote", "get-url", "origin"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ).stdout.strip()
+            if cur_url != git_url:
+                subprocess.run(
+                    ["git", "-C", str(checkout_dir), "remote", "set-url", "origin", git_url],
+                    check=True,
+                )
+            fetch_ref = branch if branch else "HEAD"
+            subprocess.run(
+                ["git", "-C", str(checkout_dir), "fetch", "--depth=1", "origin", fetch_ref],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(checkout_dir), "reset", "--hard", "FETCH_HEAD"],
+                check=True,
+                stdout=subprocess.PIPE,
+            )
+            subprocess.run(
+                ["git", "-C", str(checkout_dir), "clean", "-fdx"],
+                check=True,
+                stdout=subprocess.PIPE,
+            )
+        else:
+            if checkout_dir.exists():
+                import shutil
+
+                shutil.rmtree(checkout_dir)
+            cmd = ["git", "clone", "--depth=1"]
+            if branch:
+                cmd.extend(["--branch", branch])
+            cmd.extend([git_url, str(checkout_dir)])
+            subprocess.run(cmd, check=True)
+
+    scan_root: Path = custom_repo.pkgbuild_scan_root(cfg.cache_dir)
+    return scan_local_pkgbuild_repo(scan_root, custom_repo.name)
+
+
 def fetch_custom_repo_db(
     cfg: PortmanConfig, custom_repo: Any, *, force: bool = False
 ) -> dict[str, ArchPackage]:

@@ -44,16 +44,55 @@ class CustomArchRepo:
     keyring: str = ""
     verify_sig: bool = True
     pkgbuild_uris: list[str] = field(default_factory=list)
+    branch: str = ""
+    subdir: str = ""
+
+    @property
+    def is_git_pkgbuild_repo(self) -> bool:
+        """True when `sync-uri` points to an online/git PKGBUILD overlay (`git+...` or `*.git`)."""
+        if not self.urls:
+            return False
+        raw = self.urls[0]
+        if raw.startswith(("git+", "ssh://")):
+            return True
+        base_url = raw.split("::", 1)[0].rstrip("/")
+        return base_url.endswith(".git")
 
     @property
     def is_local_pkgbuild_repo(self) -> bool:
         """True when `sync-uri` points to a local directory of PKGBUILDs (`file:///...`)."""
-        return bool(self.urls) and self.urls[0].startswith("file://")
+        return bool(self.urls) and self.urls[0].startswith("file://") and not self.is_git_pkgbuild_repo
+
+    @property
+    def is_pkgbuild_overlay(self) -> bool:
+        return self.is_local_pkgbuild_repo or self.is_git_pkgbuild_repo
 
     @property
     def local_pkgbuild_root(self) -> Path:
         raw = self.urls[0]
-        return Path(raw[len("file://") :]) if raw.startswith("file://") else Path(raw)
+        base = Path(raw[len("file://") :]) if raw.startswith("file://") else Path(raw)
+        return base / self.subdir.strip("/") if self.subdir.strip("/") else base
+
+    @property
+    def git_pkgbuild_url_and_subdir(self) -> tuple[str, str]:
+        raw = self.urls[0]
+        if raw.startswith("git+"):
+            raw = raw[len("git+") :]
+        inline_sub = ""
+        if "::" in raw:
+            raw, inline_sub = raw.rsplit("::", 1)
+        sub = self.subdir.strip("/") or inline_sub.strip("/")
+        return raw, sub
+
+    def git_checkout_dir(self, cache_dir: Path = Path("/var/cache/portman")) -> Path:
+        return cache_dir / "overlays" / self.name
+
+    def pkgbuild_scan_root(self, cache_dir: Path = Path("/var/cache/portman")) -> Path:
+        if self.is_git_pkgbuild_repo:
+            _, sub = self.git_pkgbuild_url_and_subdir
+            co = self.git_checkout_dir(cache_dir)
+            return co / sub if sub else co
+        return self.local_pkgbuild_root
 
     def db_url(self, mirror: str, arch: str) -> str:
         base = mirror.replace("$repo", self.name).replace("$arch", arch).rstrip("/")
@@ -95,7 +134,9 @@ def load_custom_repos(conf_dir: Path = Path("/etc/portage")) -> dict[str, Custom
             sync_uri = sec.get("sync-uri", "").strip()
             extra_mirrors = sec.get("sync-portman-mirrors", "").strip()
             raw_urls = [u for u in ([sync_uri] + extra_mirrors.replace(",", " ").split()) if u]
-            urls = [u for u in raw_urls if u.startswith(("http://", "https://", "file://"))]
+            urls = [
+                u for u in raw_urls if u.startswith(("http://", "https://", "file://", "git+", "ssh://"))
+            ]
             if not urls:
                 continue
             loc = Path(sec.get("location", f"/var/db/repos/{name}").strip())
@@ -110,6 +151,8 @@ def load_custom_repos(conf_dir: Path = Path("/etc/portage")) -> dict[str, Custom
                 keyring=sec.get("sync-portman-keyring", "").strip(),
                 verify_sig=verify_raw not in ("0", "false", "no"),
                 pkgbuild_uris=pb_uris,
+                branch=sec.get("sync-portman-branch", "").strip(),
+                subdir=sec.get("sync-portman-subdir", "").strip(),
             )
     return repos
 

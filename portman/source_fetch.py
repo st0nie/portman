@@ -139,13 +139,17 @@ def _find_local_pkgbuild_dir(root_dir: Path, pkgbase: str) -> Path | None:
 
 
 def resolve_pkgbuild_candidates(
-    repo: str, pkgbase: str, conf_dir: Path = Path("/etc/portage")
+    repo: str,
+    pkgbase: str,
+    conf_dir: Path = Path("/etc/portage"),
+    cache_dir: Path = Path("/var/cache/portman"),
 ) -> list[str]:
     """Return ordered list of PKGBUILD source URIs to try for `(repo, pkgbase)`.
 
     Supports:
     - `aur` -> AUR git repo
     - Local PKGBUILD overlay (`sync-uri = file:///path/to/pkgbuilds`) -> local directory copy
+    - Online Git PKGBUILD overlay (`sync-uri = git+https://...` / `*.git`) -> synced local checkout copy
     - Third-party binary repos -> `sync-portman-pkgbuild-uri` (`git-subdir+<url>::<subpath>`
       or per-pkg git URL) + automatic AUR fallback
     - Official Arch repos (`core`, `extra`, `multilib`) -> Arch GitLab packaging
@@ -156,8 +160,8 @@ def resolve_pkgbuild_candidates(
     custom_repos = load_custom_repos(conf_dir)
     if repo in custom_repos:
         crepo = custom_repos[repo]
-        if crepo.is_local_pkgbuild_repo:
-            return [f"local-dir+{crepo.local_pkgbuild_root}"]
+        if crepo.is_pkgbuild_overlay:
+            return [f"local-dir+{crepo.pkgbuild_scan_root(cache_dir)}"]
         uris: list[str] = []
         for tmpl in crepo.pkgbuild_uris:
             expanded = tmpl.replace("$pkgbase", pkgbase).replace("$repo", repo)
@@ -185,12 +189,22 @@ def clone_pkgbuild(
     arch_ver: str = "",
     cfg: PortmanConfig | None = None,
 ) -> None:
-    """Clone or copy PKGBUILD from local overlay, AUR, third-party `sync-portman-pkgbuild-uri`, or Arch GitLab."""
+    """Clone or copy PKGBUILD from local/git overlay, AUR, third-party `sync-portman-pkgbuild-uri`, or Arch GitLab."""
     if dest.exists():
         shutil.rmtree(dest)
 
     conf_dir = cfg.portage_conf_dir if cfg is not None else Path("/etc/portage")
-    urls = resolve_pkgbuild_candidates(repo, pkgbase, conf_dir=conf_dir)
+    cache_dir = cfg.cache_dir if cfg is not None else Path("/var/cache/portman")
+
+    # If a git PKGBUILD overlay's cached checkout was cleaned, auto-sync it on demand
+    crepo = load_custom_repos(conf_dir).get(repo)
+    if crepo is not None and crepo.is_git_pkgbuild_repo and not (crepo.git_checkout_dir(cache_dir) / ".git").exists():
+        from portman.archdb import sync_git_pkgbuild_repo
+
+        eff_cfg = cfg if cfg is not None else PortmanConfig(portage_conf_dir=conf_dir, cache_dir=cache_dir)
+        sync_git_pkgbuild_repo(eff_cfg, crepo, force=True)
+
+    urls = resolve_pkgbuild_candidates(repo, pkgbase, conf_dir=conf_dir, cache_dir=cache_dir)
     is_official = repo in ("core", "extra", "multilib")
 
     last_err: Exception | None = None

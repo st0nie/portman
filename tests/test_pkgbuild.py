@@ -1,12 +1,14 @@
 """Unit tests for PKGBUILD(5) metadata parsing, checksums (b2/sha512/sha256/md5), and VCS URIs."""
 
 import hashlib
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from portman.archdb import scan_local_pkgbuild_repo
-from portman.config import PortmanConfig
+from portman.archdb import scan_local_pkgbuild_repo, sync_git_pkgbuild_repo
+from portman.config import PortmanConfig, load_custom_repos
 from portman.repo_gen import generate_custom_repo_overlay
 from portman.source_fetch import (
     _split_git_subdir_spec,
@@ -205,6 +207,98 @@ class TestPkgbuildSupport(unittest.TestCase):
             dest2 = root / "work2"
             clone_pkgbuild("local", "split-demo", dest2, cfg=cfg)
             self.assertTrue((dest2 / "PKGBUILD").is_file())
+
+    def test_online_git_pkgbuild_overlay_sync_update_and_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote-overlay.git-src"
+            pkg_dir = remote / "packages" / "git-hello"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "hello.sh").write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+            (pkg_dir / "PKGBUILD").write_text(
+                'pkgname=git-hello\n'
+                'pkgver=1.0.0\n'
+                'pkgrel=1\n'
+                'pkgdesc="Git overlay package"\n'
+                'source=("hello.sh")\n'
+                'sha256sums=("SKIP")\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-b", "dev"], cwd=remote, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["git", "config", "user.email", "test@portman.local"], cwd=remote, check=True)
+            subprocess.run(["git", "config", "user.name", "Tester"], cwd=remote, check=True)
+            subprocess.run(["git", "add", "."], cwd=remote, check=True)
+            subprocess.run(["git", "commit", "-m", "v1"], cwd=remote, check=True, stdout=subprocess.PIPE)
+
+            conf_dir = root / "etc/portage"
+            (conf_dir / "repos.conf").mkdir(parents=True)
+            overlay_dir = root / "var/db/repos/my-overlay"
+            (conf_dir / "repos.conf/my-overlay.conf").write_text(
+                "[my-overlay]\n"
+                f"location = {overlay_dir}\n"
+                "priority = 55\n"
+                "sync-type = portman\n"
+                f"sync-uri = git+file://{remote}::packages\n"
+                "sync-portman-branch = dev\n"
+                "auto-sync = yes\n",
+                encoding="utf-8",
+            )
+            # Also verify plain `https://.../*.git` detection
+            (conf_dir / "repos.conf/plain-git.conf").write_text(
+                "[plain-git]\n"
+                "sync-type = portman\n"
+                "sync-uri = https://github.com/alice/my-pkgbuilds.git\n"
+                "sync-portman-subdir = pkgs\n",
+                encoding="utf-8",
+            )
+
+            crepos = load_custom_repos(conf_dir)
+            crepo = crepos["my-overlay"]
+            self.assertTrue(crepo.is_git_pkgbuild_repo)
+            self.assertFalse(crepo.is_local_pkgbuild_repo)
+            self.assertEqual(crepo.git_pkgbuild_url_and_subdir, (f"file://{remote}", "packages"))
+            self.assertTrue(crepos["plain-git"].is_git_pkgbuild_repo)
+            self.assertEqual(
+                crepos["plain-git"].git_pkgbuild_url_and_subdir,
+                ("https://github.com/alice/my-pkgbuilds.git", "pkgs"),
+            )
+
+            cfg = PortmanConfig(
+                arch_repo_dir=root / "var/db/repos/arch",
+                aur_repo_dir=root / "var/db/repos/aur",
+                state_dir=root / "var/lib/portman",
+                cache_dir=root / "var/cache/portman",
+                portage_conf_dir=conf_dir,
+            )
+
+            # 1) Initial sync & overlay generation
+            pkgs1 = sync_git_pkgbuild_repo(cfg, crepo, force=True)
+            self.assertEqual(pkgs1["git-hello"].version, "1.0.0-1")
+            count = generate_custom_repo_overlay(cfg, "my-overlay", pkgs1, overlay_dir=overlay_dir, is_binary_repo=False)
+            self.assertEqual(count, 1)
+
+            # 2) Upstream bumps version -> re-sync picks up 1.1.0-1
+            (pkg_dir / "PKGBUILD").write_text(
+                'pkgname=git-hello\n'
+                'pkgver=1.1.0\n'
+                'pkgrel=1\n'
+                'pkgdesc="Git overlay package v2"\n'
+                'source=("hello.sh")\n'
+                'sha256sums=("SKIP")\n',
+                encoding="utf-8",
+            )
+            (pkg_dir / "hello.sh").write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=remote, check=True)
+            subprocess.run(["git", "commit", "-m", "v2"], cwd=remote, check=True, stdout=subprocess.PIPE)
+
+            pkgs2 = sync_git_pkgbuild_repo(cfg, crepo, force=True)
+            self.assertEqual(pkgs2["git-hello"].version, "1.1.0-1")
+
+            # 3) clone_pkgbuild copies from synced checkout (and auto-recovers even if cache checkout is wiped!)
+            shutil.rmtree(crepo.git_checkout_dir(cfg.cache_dir))
+            dest = root / "work-git"
+            clone_pkgbuild("my-overlay", "git-hello", dest, cfg=cfg)
+            self.assertIn("echo v2", (dest / "hello.sh").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

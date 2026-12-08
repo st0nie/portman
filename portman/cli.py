@@ -16,6 +16,7 @@ from portman.archdb import (
     fetch_sync_dbs,
     read_local_pacman_db,
     scan_local_pkgbuild_repo,
+    sync_git_pkgbuild_repo,
 )
 from portman.binhost import serve_binhost
 from portman.config import PortmanConfig, load_custom_repos
@@ -40,11 +41,23 @@ from portman.source_fetch import fetch_and_unpack_pkgbuild
 
 def _sync_one_custom_repo(cfg: PortmanConfig, crepo: object, *, force: bool) -> int:
     if crepo.is_local_pkgbuild_repo:
+        scan_root = crepo.pkgbuild_scan_root(cfg.cache_dir)
         print(
-            f"[portman] Scanning local PKGBUILD overlay '{crepo.name}' ({crepo.local_pkgbuild_root})...",
+            f"[portman] Scanning local PKGBUILD overlay '{crepo.name}' ({scan_root})...",
             flush=True,
         )
-        rpkgs = scan_local_pkgbuild_repo(crepo.local_pkgbuild_root, crepo.name)
+        rpkgs = scan_local_pkgbuild_repo(scan_root, crepo.name)
+        count = generate_custom_repo_overlay(
+            cfg, crepo.name, rpkgs, overlay_dir=crepo.location, is_binary_repo=False
+        )
+    elif crepo.is_git_pkgbuild_repo:
+        git_url, subdir = crepo.git_pkgbuild_url_and_subdir
+        suffix = f" (subdir={subdir})" if subdir else ""
+        print(
+            f"[portman] Syncing Git PKGBUILD overlay '{crepo.name}' ({git_url}{suffix})...",
+            flush=True,
+        )
+        rpkgs = sync_git_pkgbuild_repo(cfg, crepo, force=force)
         count = generate_custom_repo_overlay(
             cfg, crepo.name, rpkgs, overlay_dir=crepo.location, is_binary_repo=False
         )
