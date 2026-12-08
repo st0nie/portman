@@ -38,7 +38,8 @@ RUN ln -sf libpython3.14.so.1.0 /opt/portman/lib/libpython3.14.so \
     && printf '#!/bin/sh\nexport PORTAGE_PYTHON=/opt/portman/bin/python3\nexec /opt/portman/bin/python3 /opt/portman/bin/fixpackages.py "$@"\n' > /usr/local/bin/fixpackages \
     && printf '#!/bin/sh\nexport PORTAGE_PYTHON=/opt/portman/bin/python3\nexec /opt/portman/bin/python3 /opt/portman/bin/emaint.py "$@"\n' > /usr/local/bin/emaint \
     && printf '#!/bin/sh\nexport PYTHONPATH="/workspace${PYTHONPATH:+:$PYTHONPATH}"\nexec /opt/portman/bin/python3 -m portman.cli "$@"\n' > /usr/local/bin/portman \
-    && chmod +x /usr/local/bin/emerge /usr/local/bin/fixpackages /usr/local/bin/emaint /usr/local/bin/portman \
+    && printf '#!/bin/sh\nexport PYTHONPATH="/workspace${PYTHONPATH:+:$PYTHONPATH}"\nexec /opt/portman/bin/python3 -m portman.eselect "$@"\n' > /usr/local/bin/eselect \
+    && chmod +x /usr/local/bin/emerge /usr/local/bin/fixpackages /usr/local/bin/emaint /usr/local/bin/portman /usr/local/bin/eselect \
     && PORTAGE_USERNAME=root PORTAGE_GRPNAME=root emerge --version
 
 WORKDIR /workspace

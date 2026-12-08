@@ -192,7 +192,13 @@ export PORTAGE_PYTHON="${PORTMAN_PREFIX}/bin/python3"
 exec "${PORTMAN_PREFIX}/bin/python3" "${PORTMAN_PREFIX}/bin/emaint.py" "\$@"
 EOF
 
-chmod +x /usr/local/bin/portman /usr/local/bin/emerge /usr/local/bin/fixpackages /usr/local/bin/emaint
+cat > /usr/local/bin/eselect <<EOF
+#!/bin/sh
+export PYTHONPATH="${PORTMAN_PREFIX}/src/portman\${PYTHONPATH:+:\$PYTHONPATH}"
+exec "${PORTMAN_PREFIX}/bin/python3" -m portman.eselect "\$@"
+EOF
+
+chmod +x /usr/local/bin/portman /usr/local/bin/emerge /usr/local/bin/fixpackages /usr/local/bin/emaint /usr/local/bin/eselect
 
 if [[ ${SKIP_MIGRATE} -eq 0 ]]; then
     info "Step 6/6: Syncing Arch repositories and migrating /var/lib/pacman/local -> Portage VDB..."
@@ -216,7 +222,9 @@ cat <<'EOF'
   emerge -av arch/ripgrep             Install official Arch binary cache
   emerge -av pfetch                   Install AUR package directly (auto ::aur)
   USE="source" emerge -av arch/tree   Compile official pkg from PKGBUILD
-  portman provider choose jack        Select virtual package provider
+  eselect provider list jack          List virtual package providers
+  eselect provider set jack 2         Select provider by index or name
+  eselect repository list             List configured repositories
   emerge --depclean                   Clean unused dependencies
   dispatch-conf                       Manage /etc config file updates
 ========================================================================

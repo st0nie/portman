@@ -294,6 +294,7 @@ def rollback_to_pacman(
             Path("/opt/portman"),
             Path("/usr/local/bin/portman"),
             Path("/usr/local/bin/emerge"),
+            Path("/usr/local/bin/eselect"),
             Path("/usr/local/bin/fixpackages"),
             Path("/usr/local/bin/emaint"),
         ):

@@ -37,7 +37,7 @@ sudo portman rollback
 | **Full `PKGBUILD(5)` Source Builds (`USE="source"` & `::aur`)** | No `makepkg` or `pacman` needed, with `-network-sandbox` enabled for AUR builds that fetch crates/modules. Supports all checksums (`b2sums`/`sha512sums`/`sha256sums`/`md5sums` + `validpgpkeys`), `git+` (`#tag=`/`#commit=`/`#branch=`/`?signed`), `options=(!lto !buildflags !makeflags !libtool !staticlibs !emptydirs)`, dynamic `pkgver()`, split packages, Portage `CFLAGS`/`package.env`, and `/etc/portage/patches` (`eapply_user`). |
 | **`%REPLACES%` Migration** | Unambiguous 1-to-1 renames generate Portage `profiles/updates/` `move` directives (850+ rules); versioned/coexisting replacements emit EAPI 8 soft blockers (`!`). |
 | **100% `alpm-hooks(5)` Parity** | Supports `PreTransaction`/`PostTransaction`, `Install`/`Upgrade`/`Remove`, `AbortOnFail`, `Depends`, `NeedsTargets`, `/dev/null` masking, `cwd="/"`, and **transaction-level deduplication** (each hook runs once at the end of an `emerge` transaction). |
-| **Virtual Provider Selection** | `portman provider list/set/choose <virtual>` lets you inspect, interactively choose (`pacman`-style), or permanently pin providers in `/etc/portage/portman-providers.conf`. |
+| **Virtual Provider Selection (`eselect`)** | Gentoo-native `eselect provider list/show/set/unset <virtual>` (by index or name), `eselect repository list`, and `eselect profile show`, persisted in `/etc/portage/portman-providers.conf`. |
 | **`preserve-libs` Without `pax-utils`** | Pure-Python ELF64/ELF32 scanner (`elfscan.py` + `/usr/bin/scanelf` shim) populates `NEEDED.ELF.2` so Portage preserves `.so` libraries across rolling soname bumps (e.g. `openssl 3 → 4`). |
 
 ## Everyday Usage
@@ -61,11 +61,11 @@ USE="source" CFLAGS="-O3 -march=native -pipe" emerge -av arch/tree
 emerge -av pfetch
 emerge -av arch/tty-clock::aur
 
-# Choose / pin a virtual package provider (e.g. pipewire-jack over jack2)
-portman provider list jack
-portman provider set jack pipewire-jack
-# Or interactive pacman-style prompt:
-portman provider choose jack --install
+# Select / pin a virtual package provider (Gentoo eselect style!)
+eselect provider list jack
+eselect provider set jack 2              # by index number (or `pipewire-jack`)
+eselect provider show jack
+eselect repository list
 
 # Manage /etc config changes & clean orphans
 dispatch-conf

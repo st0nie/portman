@@ -69,6 +69,7 @@ rm -rf \
     /run/portman-active-tx \
     /usr/local/bin/portman \
     /usr/local/bin/emerge \
+    /usr/local/bin/eselect \
     /usr/local/bin/fixpackages \
     /usr/local/bin/emaint \
     /usr/lib/portage \
