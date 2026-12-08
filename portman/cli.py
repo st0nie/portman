@@ -189,6 +189,60 @@ def cmd_rollback(cfg: PortmanConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_self_update(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    from portman.self_update import DEFAULT_BIN_DIR, DEFAULT_PREFIX, run_self_update
+
+    prefix = Path(args.prefix) if args.prefix else DEFAULT_PREFIX
+    bin_dir = Path(args.bin_dir) if args.bin_dir else DEFAULT_BIN_DIR
+    source_dir = Path(args.source_dir) if args.source_dir else None
+    res = run_self_update(
+        cfg,
+        repo_url=args.repo_url,
+        branch=args.branch,
+        source_dir=source_dir,
+        portage_version=args.portage_version,
+        prefix=prefix,
+        bin_dir=bin_dir,
+        check_only=args.check,
+        dry_run=args.dry_run,
+        force=args.force,
+    )
+    if args.check:
+        return 0 if not res.updated else 2
+    return 0
+
+
+def cmd_internal_post_update(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    from portman.self_update import DEFAULT_BIN_DIR, DEFAULT_PREFIX, refresh_installed_assets
+
+    eff_cfg = PortmanConfig(
+        arch_repo_dir=Path(args.arch_repo_dir) if args.arch_repo_dir else cfg.arch_repo_dir,
+        aur_repo_dir=Path(args.aur_repo_dir) if args.aur_repo_dir else cfg.aur_repo_dir,
+        portage_conf_dir=Path(args.conf_dir) if args.conf_dir else cfg.portage_conf_dir,
+        state_dir=cfg.state_dir,
+        cache_dir=cfg.cache_dir,
+        vdb_dir=cfg.vdb_dir,
+        world_file=cfg.world_file,
+        pacman_local_dir=cfg.pacman_local_dir,
+        container_mode=cfg.container_mode,
+    )
+    prefix = Path(args.prefix) if args.prefix else DEFAULT_PREFIX
+    bin_dir = Path(args.bin_dir) if args.bin_dir else DEFAULT_BIN_DIR
+    scanelf_bin = Path(args.scanelf_bin) if args.scanelf_bin else Path("/usr/bin/scanelf")
+
+    refreshed, eclass_changed = refresh_installed_assets(
+        eff_cfg,
+        prefix=prefix,
+        bin_dir=bin_dir,
+        scanelf_bin=scanelf_bin,
+    )
+    for item in refreshed:
+        print(f"REFRESHED:{item}")
+    if eclass_changed:
+        print("ECLASS_CHANGED=1")
+    return 0
+
+
 def cmd_binhost(cfg: PortmanConfig, args: argparse.Namespace) -> int:
     serve_binhost(cfg, host=args.host, port=args.port)
     return 0
@@ -671,6 +725,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prb.set_defaults(handler=cmd_rollback)
 
+    # self-update (upgrade portman & optionally isolated Portage runtime in place)
+    psu = sub.add_parser("self-update", help="Upgrade portman itself (and optionally isolated Portage runtime)")
+    psu.add_argument("--repo-url", default=None, help="Git repository URL (default: detected origin or st0nie/portman)")
+    psu.add_argument("--branch", default=None, help="Git branch to pull (default: detected branch or main)")
+    psu.add_argument("--source-dir", default=None, help="Update from a local directory instead of git remote")
+    psu.add_argument("--portage-version", default=None, help="Also upgrade isolated Gentoo Portage runtime (e.g. 3.0.84)")
+    psu.add_argument("--prefix", default=None, help="portman installation prefix (default: /opt/portman)")
+    psu.add_argument("--bin-dir", default=None, help="CLI wrapper directory (default: /usr/local/bin)")
+    psu.add_argument("--check", action="store_true", help="Check if an update is available (exit 2 if update available)")
+    psu.add_argument("--dry-run", action="store_true", help="Preview update without modifying files")
+    psu.add_argument("--force", action="store_true", help="Re-apply update and refresh assets even if commit matches")
+    psu.set_defaults(handler=cmd_self_update)
+
     # binhost
     pb = sub.add_parser("binhost", help="Run local HTTP Arch->GPKG binary cache server")
     pb.add_argument("--host", default=None, help="Bind address (default 127.0.0.1)")
@@ -742,6 +809,15 @@ def build_parser() -> argparse.ArgumentParser:
     pi = sub.add_parser("_run-install", help=argparse.SUPPRESS)
     pi.add_argument("func")
     pi.set_defaults(handler=cmd_internal_run_install)
+
+    ppu = sub.add_parser("_post-update", help=argparse.SUPPRESS)
+    ppu.add_argument("--prefix", default=None)
+    ppu.add_argument("--bin-dir", default=None)
+    ppu.add_argument("--conf-dir", default=None)
+    ppu.add_argument("--arch-repo-dir", default=None)
+    ppu.add_argument("--aur-repo-dir", default=None)
+    ppu.add_argument("--scanelf-bin", default=None)
+    ppu.set_defaults(handler=cmd_internal_post_update)
 
     return p
 

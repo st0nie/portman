@@ -12,6 +12,23 @@ curl -fsSL https://raw.githubusercontent.com/st0nie/portman/main/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/st0nie/portman/main/install.sh | sudo bash -s -- --retire-pacman
 ```
 
+### Upgrading `portman` Itself
+
+`portman` supports safe in-place self-updates (atomic source swap with automatic rollback on syntax/post-update error, refreshing the Portage sync plugin, `arch.eclass`, portman-managed `bashrc`, and CLI wrappers without touching your `make.conf`, `repos.conf`, `@world`, or VDB):
+
+```bash
+# Check if an update is available
+portman self-update --check
+
+# Upgrade portman itself in place
+sudo portman self-update
+
+# Also upgrade the isolated Gentoo Portage runtime under /opt/portman (e.g. 3.0.83 -> 3.0.84)
+sudo portman self-update --portage-version 3.0.84
+```
+
+Re-running `install.sh` on an already-migrated system (even with `pacman` retired) is also safe — it automatically detects the existing installation and performs an in-place upgrade without re-running `migrate`.
+
 ### Safe Rollback / One-Click Uninstall (Back to `pacman` Anytime)
 
 Changed your mind? `portman` supports **lossless migration back to `pacman`** — every package you installed or upgraded via `emerge` is exported back into `/var/lib/pacman/local`, `/usr/bin/pacman` is restored, and `pacman -Dk` verifies database integrity:
