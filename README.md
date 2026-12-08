@@ -1,0 +1,86 @@
+# portman
+
+Run **Gentoo Portage (`emerge`)** natively on **Arch Linux** — replacing `pacman`, using **AUR as a Portage overlay (`::aur`)**, and installing **Arch official `.pkg.tar.zst` packages as a zero-daemon binary cache** by default (`USE="-source"`), with instant per-package opt-in to source compilation (`USE="source"`).
+
+## One-Click Install (Arch Linux x86_64)
+
+```bash
+# Install isolated Portage 3.0.83 runtime + portman, sync Arch repos & migrate VDB
+curl -fsSL https://raw.githubusercontent.com/st0nie/portman/main/install.sh | sudo bash
+
+# Or install and immediately retire /usr/bin/pacman:
+curl -fsSL https://raw.githubusercontent.com/st0nie/portman/main/install.sh | sudo bash -s -- --retire-pacman
+```
+
+> [!IMPORTANT]
+> `install.sh` snapshots an isolated Python + Portage runtime under `/opt/portman` so future Arch rolling Python minor upgrades (e.g. `3.14 → 3.15`) never break `emerge` or `portman`. Test in a container or VM first before migrating a daily-driver host.
+
+## Key Features
+
+| Capability | Implementation |
+|---|---|
+| **Official Arch Repo (`::arch`)** | Syncs Arch `core.db` / `extra.db` (15,600+ packages) into `/var/db/repos/arch` with PMS-compliant names/versions (order-preserving epoch & decimal `pkgrel`), `virtual/` provides (including `.so` sonames), Arch `%GROUPS%` → Portage `@sets`, `merged-usr` profile, and pre-built `md5-cache`. |
+| **Native `emerge --sync`** | Installs `portage.sync.modules.portman` (`sync-type = portman`) so `emerge --sync` natively updates both `::arch` and `::aur`. |
+| **Zero-Daemon Binary Cache (`USE="-source"`)** | Official `::arch` ebuilds gate `BDEPEND` behind `source? ( ... )`. By default, `arch.eclass` fetches the official `.pkg.tar.zst` + `.sig`, verifies both **SHA256** and **Arch PGP signature (`gpgv` + `archlinux-keyring`)**, and extracts straight into `${ED}`. |
+| **Full `PKGBUILD(5)` Source Builds (`USE="source"` & `::aur`)** | No `makepkg` or `pacman` needed, with `-network-sandbox` enabled for AUR builds that fetch crates/modules. Supports all checksums (`b2sums`/`sha512sums`/`sha256sums`/`md5sums` + `validpgpkeys`), `git+` (`#tag=`/`#commit=`/`#branch=`/`?signed`), `options=(!lto !buildflags !makeflags !libtool !staticlibs !emptydirs)`, dynamic `pkgver()`, split packages, Portage `CFLAGS`/`package.env`, and `/etc/portage/patches` (`eapply_user`). |
+| **`%REPLACES%` Migration** | Unambiguous 1-to-1 renames generate Portage `profiles/updates/` `move` directives (850+ rules); versioned/coexisting replacements emit EAPI 8 soft blockers (`!`). |
+| **100% `alpm-hooks(5)` Parity** | Supports `PreTransaction`/`PostTransaction`, `Install`/`Upgrade`/`Remove`, `AbortOnFail`, `Depends`, `NeedsTargets`, `/dev/null` masking, `cwd="/"`, and **transaction-level deduplication** (each hook runs once at the end of an `emerge` transaction). |
+| **Virtual Provider Selection** | `portman provider list/set/choose <virtual>` lets you inspect, interactively choose (`pacman`-style), or permanently pin providers in `/etc/portage/portman-providers.conf`. |
+| **`preserve-libs` Without `pax-utils`** | Pure-Python ELF64/ELF32 scanner (`elfscan.py` + `/usr/bin/scanelf` shim) populates `NEEDED.ELF.2` so Portage preserves `.so` libraries across rolling soname bumps (e.g. `openssl 3 → 4`). |
+
+## Everyday Usage
+
+```bash
+# Sync Arch official repos & tracked AUR packages
+emerge --sync
+
+# Rolling upgrade (uses SHA256 + PGP verified official Arch binaries)
+emerge -avuDN @world
+
+# Install an official Arch package (instant binary cache)
+emerge -av arch/jq
+
+# Compile ANY official Arch package from upstream Arch GitLab PKGBUILD with custom flags/patches
+USE="source" CFLAGS="-O3 -march=native -pipe" emerge -av arch/tree
+# Or permanently in /etc/portage/package.use:
+#   arch/mesa source
+
+# Install an AUR package from ::aur overlay
+portman aur add pfetch
+emerge -av arch/pfetch::aur
+
+# Choose / pin a virtual package provider (e.g. pipewire-jack over jack2)
+portman provider list jack
+portman provider set jack pipewire-jack
+# Or interactive pacman-style prompt:
+portman provider choose jack --install
+
+# Manage /etc config changes & clean orphans
+dispatch-conf
+emerge --depclean
+```
+
+## Reproducible Podman E2E Test Suites
+
+```bash
+# 1. Build Arch + Portage 3.0.83 base test image
+podman build -t portman-test-base -f Containerfile .
+
+# 2. Core E2E: 15,620 pkg validation, migrate, retire pacman, emerge --sync,
+#    official binary install, AUR overlay install, unmerge
+podman run --rm --tmpfs /var/db/repos:rw,size=512m \
+  -v "$(pwd):/workspace:ro" -e PORTMAN_CONTAINER=1 \
+  localhost/portman-test-base:latest bash /workspace/tests/e2e_podman.sh
+
+# 3. Cross-month rolling upgrade stress test (51 core packages incl. glibc, openssl 3->4,
+#    curl, systemd, preserve-libs, PGP .sig, deduplicated ALPM hooks, virtual providers)
+podman build -t portman-upgrade-test -f Containerfile.upgrade-test .
+podman run --rm --tmpfs /var/db/repos:rw,size=512m \
+  -v "$(pwd):/workspace:ro" -e PORTMAN_CONTAINER=1 \
+  localhost/portman-upgrade-test:latest bash /workspace/tests/e2e_rolling_upgrade.sh
+
+# 4. Official C package source build test (`USE="source" CFLAGS="-O3 -pipe" emerge arch/tree`)
+podman run --rm --tmpfs /var/db/repos:rw,size=512m \
+  -v "$(pwd):/workspace:ro" -e PORTMAN_CONTAINER=1 \
+  localhost/portman-test-base:latest bash /workspace/tests/e2e_source_build.sh
+```

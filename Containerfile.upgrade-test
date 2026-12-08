@@ -1,0 +1,44 @@
+# Multi-stage test image:
+# Takes an UNTOUCHED 2-month-old `archlinux:latest` (NO pacman -Syu!)
+# and installs an isolated Portage 3.0.83 + Python 3.14 runtime under /opt/portman
+# so we can test a REAL cross-month `emerge -vuDN @world` rolling upgrade
+# (including glibc, curl, systemd, and the openssl -> openssl + openssl-3 split!).
+
+FROM localhost/portman-test-base:latest AS runtime
+
+FROM docker.io/library/archlinux:latest
+
+# Use fast domestic Arch mirrors (USTC + Aliyun + SJTU)
+RUN printf 'Server = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch\nServer = https://mirrors.aliyun.com/archlinux/$repo/os/$arch\nServer = https://mirror.sjtu.edu.cn/archlinux/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist
+
+# Copy isolated Python 3.14 + its private shared libs into /opt/portman
+# (completely decoupled from Arch system packages and untouched /var/lib/pacman/local!)
+COPY --from=runtime /usr/bin/python3.14 /opt/portman/bin/python3.14
+COPY --from=runtime /usr/lib/python3.14 /opt/portman/lib/python3.14
+COPY --from=runtime /usr/lib/libpython3.14.so.1.0 /opt/portman/lib/libpython3.14.so.1.0
+COPY --from=runtime /usr/lib/libmpdec.so* /opt/portman/lib/
+COPY --from=runtime /usr/lib/libexpat.so* /opt/portman/lib/
+COPY --from=runtime /usr/lib/libffi.so* /opt/portman/lib/
+COPY --from=runtime /usr/lib/libssl.so* /opt/portman/lib/
+COPY --from=runtime /usr/lib/libcrypto.so* /opt/portman/lib/
+
+# Copy Portage 3.0.83 runtime files (NOT registered in pacman DB)
+COPY --from=runtime /usr/lib/portage /usr/lib/portage
+COPY --from=runtime /usr/share/portage /usr/share/portage
+COPY --from=runtime /usr/sbin/emerge /opt/portman/bin/emerge.py
+COPY --from=runtime /usr/bin/ebuild /opt/portman/bin/ebuild.py
+COPY --from=runtime /usr/sbin/fixpackages /opt/portman/bin/fixpackages.py
+COPY --from=runtime /usr/sbin/emaint /opt/portman/bin/emaint.py
+
+# Create isolated Python & emerge/portman wrappers (with ALPM transaction hook batching!)
+RUN ln -sf libpython3.14.so.1.0 /opt/portman/lib/libpython3.14.so \
+    && printf '#!/bin/sh\nexport PYTHONHOME=/opt/portman\nexport LD_LIBRARY_PATH="/opt/portman/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexec /opt/portman/bin/python3.14 "$@"\n' > /opt/portman/bin/python3 \
+    && chmod +x /opt/portman/bin/python3 \
+    && printf '#!/bin/sh\nexport PORTAGE_PYTHON=/opt/portman/bin/python3\nTX_FILE="/run/portman-tx-$$.jsonl"\nif [ -w /run ]; then\n  printf "%%s\\n" "$TX_FILE" > /run/portman-active-tx\n  trap '\''rm -f /run/portman-active-tx; if [ -f "$TX_FILE" ] && command -v portman >/dev/null 2>&1; then portman hooks flush --tx-file "$TX_FILE" || true; fi'\'' EXIT\nfi\n/opt/portman/bin/python3 /opt/portman/bin/emerge.py "$@"\n' > /usr/local/bin/emerge \
+    && printf '#!/bin/sh\nexport PORTAGE_PYTHON=/opt/portman/bin/python3\nexec /opt/portman/bin/python3 /opt/portman/bin/fixpackages.py "$@"\n' > /usr/local/bin/fixpackages \
+    && printf '#!/bin/sh\nexport PORTAGE_PYTHON=/opt/portman/bin/python3\nexec /opt/portman/bin/python3 /opt/portman/bin/emaint.py "$@"\n' > /usr/local/bin/emaint \
+    && printf '#!/bin/sh\nexport PYTHONPATH="/workspace${PYTHONPATH:+:$PYTHONPATH}"\nexec /opt/portman/bin/python3 -m portman.cli "$@"\n' > /usr/local/bin/portman \
+    && chmod +x /usr/local/bin/emerge /usr/local/bin/fixpackages /usr/local/bin/emaint /usr/local/bin/portman \
+    && PORTAGE_USERNAME=root PORTAGE_GRPNAME=root emerge --version
+
+WORKDIR /workspace

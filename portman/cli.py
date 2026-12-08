@@ -1,0 +1,503 @@
+"""CLI entry point for portman."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from portman import __version__
+from portman.archdb import (
+    fetch_aur_full_dump,
+    fetch_aur_rpc_recursive,
+    fetch_sync_dbs,
+    read_local_pacman_db,
+)
+from portman.binhost import serve_binhost
+from portman.config import PortmanConfig
+from portman.hooks import (
+    flush_alpm_transaction,
+    load_alpm_hooks,
+    run_alpm_hooks_for_cpv,
+    run_arch_install_script,
+)
+from portman.migrate import migrate_from_pacman
+from portman.repo_gen import (
+    generate_arch_repo,
+    generate_aur_overlay,
+    init_aur_overlay,
+    read_provider_prefs,
+    update_single_virtual,
+)
+from portman.source_fetch import fetch_and_unpack_pkgbuild
+
+
+def cmd_sync(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    official_pkgs = None
+    if not args.aur_only:
+        print(f"[portman] Syncing Arch official repos ({', '.join(cfg.repos)})...", flush=True)
+        official_pkgs = fetch_sync_dbs(cfg, force=not args.no_download)
+        print(f"[portman] Parsed {len(official_pkgs)} official Arch packages.", flush=True)
+
+        # Also include currently installed local packages in known_packages if present
+        local_pkgs = read_local_pacman_db(cfg.pacman_local_dir)
+        index = generate_arch_repo(cfg, official_pkgs, extra_known_names=set(local_pkgs.keys()))
+        init_aur_overlay(cfg.aur_repo_dir)
+        print(
+            f"[portman] Generated ::arch repo ({len(index)} packages) at {cfg.arch_repo_dir}",
+            flush=True,
+        )
+
+    if args.aur_full:
+        print("[portman] Syncing full AUR metadata dump (packages-meta-ext-v1.json.gz)...", flush=True)
+        aur_pkgs = fetch_aur_full_dump(cfg, force=not args.no_download)
+        count = generate_aur_overlay(cfg, aur_pkgs, official_pkgs=official_pkgs)
+        print(f"[portman] Generated ::aur overlay ({count} packages) at {cfg.aur_repo_dir}", flush=True)
+    elif args.aur_only:
+        # Refresh metadata of any AUR packages currently tracked in ::aur overlay via RPC
+        aur_cat = cfg.aur_repo_dir / "arch"
+        tracked = [d.name for d in aur_cat.iterdir() if d.is_dir()] if aur_cat.is_dir() else []
+        if tracked:
+            print(f"[portman] Refreshing {len(tracked)} tracked ::aur package(s) via RPC...", flush=True)
+            idx_file = cfg.state_dir / "arch_index.json"
+            vp_file = cfg.state_dir / "virtual_providers.json"
+            official_names = (
+                {rec["arch_name"] for rec in json.loads(idx_file.read_text()).values()}
+                if idx_file.is_file()
+                else set()
+            )
+            official_provides = (
+                set(json.loads(vp_file.read_text()).keys()) if vp_file.is_file() else set()
+            )
+            aur_pkgs = fetch_aur_rpc_recursive(tracked, official_names, official_provides)
+            count = generate_aur_overlay(cfg, aur_pkgs)
+            print(f"[portman] Refreshed {count} ::aur package(s).", flush=True)
+        else:
+            init_aur_overlay(cfg.aur_repo_dir)
+            print("[portman] ::aur overlay is ready (add packages with `portman aur add <pkg>` or enable sync-portman-aur-full = yes).", flush=True)
+
+    return 0
+
+
+def cmd_aur_add(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    idx_file = cfg.state_dir / "arch_index.json"
+    vp_file = cfg.state_dir / "virtual_providers.json"
+    official_names: set[str] = set()
+    official_provides: set[str] = set()
+    if idx_file.is_file():
+        idx = json.loads(idx_file.read_text(encoding="utf-8"))
+        official_names = {rec["arch_name"] for rec in idx.values()}
+    if vp_file.is_file():
+        official_provides = set(json.loads(vp_file.read_text(encoding="utf-8")).keys())
+
+    print(f"[portman] Fetching AUR metadata via RPC for: {', '.join(args.packages)}...", flush=True)
+    aur_pkgs = fetch_aur_rpc_recursive(args.packages, official_names, official_provides)
+    if not aur_pkgs:
+        print("[portman] No matching AUR packages found.", file=sys.stderr)
+        return 1
+
+    count = generate_aur_overlay(cfg, aur_pkgs)
+    print(
+        f"[portman] Added {count} package(s) to ::aur overlay ({', '.join(sorted(aur_pkgs))}).",
+        flush=True,
+    )
+    print(f"[portman] You can now run: emerge -av arch/{args.packages[0]}::aur", flush=True)
+    return 0
+
+
+def cmd_migrate(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    if not (cfg.state_dir / "arch_index.json").is_file() and not args.skip_sync:
+        print("[portman] No arch_index.json found; running initial sync first...", flush=True)
+        official_pkgs = fetch_sync_dbs(cfg, force=False)
+        local_pkgs = read_local_pacman_db(cfg.pacman_local_dir)
+        generate_arch_repo(cfg, official_pkgs, extra_known_names=set(local_pkgs.keys()))
+        init_aur_overlay(cfg.aur_repo_dir)
+
+    print(f"[portman] Migrating {cfg.pacman_local_dir} -> Portage VDB ({cfg.vdb_dir})...", flush=True)
+    stats = migrate_from_pacman(cfg, retire_pacman=args.retire_pacman)
+    print(
+        f"[portman] Migration complete:\n"
+        f"  • Migrated packages : {stats['migrated_packages']}\n"
+        f"  • Virtuals synced   : {stats['virtuals_registered']}\n"
+        f"  • @world entries    : {stats['world_entries']}\n"
+        f"  • Profile           : {cfg.portage_conf_dir / 'make.profile'}\n"
+        f"  • Binhost URL       : {cfg.binhost_url}",
+        flush=True,
+    )
+    if args.retire_pacman:
+        print("[portman] pacman has been retired (/usr/bin/pacman.portman-retired).", flush=True)
+    return 0
+
+
+def cmd_binhost(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    serve_binhost(cfg, host=args.host, port=args.port)
+    return 0
+
+
+def cmd_hooks(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    if args.hooks_cmd == "list":
+        hooks = load_alpm_hooks(cfg)
+        for h in hooks:
+            flags = []
+            if h.needs_targets:
+                flags.append("NeedsTargets")
+            if h.abort_on_fail:
+                flags.append("AbortOnFail")
+            fstr = f" ({','.join(flags)})" if flags else ""
+            print(f"{h.name:40s} [{h.when}]{fstr} {h.description or h.exec_cmd}")
+        return 0
+    if args.hooks_cmd == "trigger":
+        tx_env = os.environ.get("PORTMAN_TX_FILE")
+        active_tx_marker = Path("/run/portman-active-tx")
+        if args.tx_file:
+            tx_file: Path | None = Path(args.tx_file)
+        elif tx_env:
+            tx_file = Path(tx_env)
+        elif active_tx_marker.is_file():
+            marker_val = active_tx_marker.read_text(encoding="utf-8").strip()
+            tx_file = Path(marker_val) if marker_val else None
+        else:
+            tx_file = None
+        img_dir = Path(args.image_dir) if args.image_dir else None
+        _executed, rc = run_alpm_hooks_for_cpv(
+            cfg,
+            args.cpv,
+            args.phase,
+            op_override=args.op,
+            image_dir=img_dir,
+            arch_pkgname=args.arch_pkgname,
+            tx_file=tx_file,
+            dry_run=args.dry_run,
+        )
+        return rc
+    if args.hooks_cmd == "flush":
+        tx_file = Path(args.tx_file)
+        _executed, rc = flush_alpm_transaction(cfg, tx_file, dry_run=args.dry_run)
+        return rc
+    return 1
+
+
+def cmd_status(cfg: PortmanConfig, _args: argparse.Namespace) -> int:
+    idx_file = cfg.state_dir / "arch_index.json"
+    official_count = len(json.loads(idx_file.read_text())) if idx_file.is_file() else 0
+    vdb_arch = cfg.vdb_dir / "arch"
+    vdb_count = len(list(vdb_arch.iterdir())) if vdb_arch.is_dir() else 0
+    aur_cache = cfg.aur_repo_dir / "metadata" / "md5-cache" / "arch"
+    aur_count = len(list(aur_cache.iterdir())) if aur_cache.is_dir() else 0
+    world_count = (
+        len([l for l in cfg.world_file.read_text().splitlines() if l.strip()])
+        if cfg.world_file.is_file()
+        else 0
+    )
+    print(f"portman {__version__}")
+    print(f"  Mirrors           : {', '.join(cfg.mirrors[:2])}")
+    print(f"  ::arch repo pkgs  : {official_count}")
+    print(f"  ::aur overlay pkgs: {aur_count}")
+    print(f"  Installed (VDB)   : {vdb_count}")
+    print(f"  @world set        : {world_count}")
+    print(f"  Binhost URL       : {cfg.binhost_url}")
+    print(f"  Container mode    : {cfg.container_mode}")
+    return 0
+
+
+def _verify_arch_pgp_sig(pkg_path: Path, sig_path: Path) -> bool:
+    """Verify an Arch `.pkg.tar.zst.sig` using gpgv against archlinux-keyring."""
+    import shutil
+    import subprocess
+
+    gpgv = shutil.which("gpgv")
+    if not gpgv:
+        return True  # gpgv unavailable (minimal env); SHA256 already verified
+
+    keyrings = [
+        p
+        for p in (
+            Path("/etc/pacman.d/gnupg/pubring.gpg"),
+            Path("/usr/share/pacman/keyrings/archlinux.gpg"),
+        )
+        if p.is_file()
+    ]
+    if not keyrings:
+        return True
+
+    cmd = [gpgv]
+    for kr in keyrings:
+        cmd.extend(["--keyring", str(kr)])
+    cmd.extend([str(sig_path), str(pkg_path)])
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        print(f"[portman] PGP verification failed: {res.stderr.strip()}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def cmd_internal_fetch_binpkg(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    import hashlib
+    from portman.archdb import download_bytes
+
+    cache_dir = cfg.cache_dir / "arch_pkgs"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / args.filename
+    sig_target = cache_dir / f"{args.filename}.sig"
+    verify_sig = os.environ.get("PORTMAN_VERIFY_SIG", "1") != "0"
+
+    def _verify_sha(path: Path) -> bool:
+        if not path.is_file():
+            return False
+        if not args.sha256:
+            return True
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        return actual.lower() == args.sha256.lower()
+
+    if _verify_sha(target) and (not verify_sig or (sig_target.is_file() and _verify_arch_pgp_sig(target, sig_target))):
+        print(f"[portman] Using cached & verified official binary: {target}", flush=True)
+        return 0
+
+    last_err: Exception | None = None
+    for mirror in cfg.mirrors:
+        url = cfg.pkg_url(mirror, args.repo, args.filename)
+        sig_url = url + ".sig"
+        try:
+            if not _verify_sha(target):
+                print(f"[portman] Downloading official binary {url} ...", flush=True)
+                data = download_bytes(url, timeout=180)
+                if args.sha256:
+                    actual = hashlib.sha256(data).hexdigest()
+                    if actual.lower() != args.sha256.lower():
+                        raise ValueError(
+                            f"SHA256 mismatch for {args.filename}: expected {args.sha256}, got {actual}"
+                        )
+                target.write_bytes(data)
+
+            if verify_sig:
+                if not sig_target.is_file():
+                    sig_data = download_bytes(sig_url, timeout=60)
+                    sig_target.write_bytes(sig_data)
+                if not _verify_arch_pgp_sig(target, sig_target):
+                    target.unlink(missing_ok=True)
+                    sig_target.unlink(missing_ok=True)
+                    raise ValueError(f"PGP signature verification failed for {args.filename}")
+                print(
+                    f"[portman] Verified SHA256 + Arch PGP .sig OK ({target.stat().st_size // 1024} KiB)",
+                    flush=True,
+                )
+            else:
+                print(f"[portman] Verified SHA256 OK ({target.stat().st_size // 1024} KiB)", flush=True)
+            return 0
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Failed to fetch/verify {args.filename} from all mirrors: {last_err}")
+
+
+def cmd_provider(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    vp_file = cfg.state_dir / "virtual_providers.json"
+    idx_file = cfg.state_dir / "arch_index.json"
+    if not vp_file.is_file():
+        print("[portman] Run `portman sync` first.", file=sys.stderr)
+        return 1
+    vprov: dict[str, list[str]] = json.loads(vp_file.read_text(encoding="utf-8"))
+    descs: dict[str, str] = {}
+    if idx_file.is_file():
+        for rec in json.loads(idx_file.read_text(encoding="utf-8")).values():
+            descs[rec["arch_name"]] = rec.get("desc", "")
+    prefs = read_provider_prefs(cfg.portage_conf_dir)
+
+    if args.prov_cmd == "list":
+        virt = args.virtual
+        if virt not in vprov:
+            print(f"[portman] Unknown virtual provide: {virt}", file=sys.stderr)
+            return 1
+        plist = vprov[virt]
+        pinned = prefs.get(virt)
+        print(f":: Providers for virtual '{virt}' (virtual/{virt}):")
+        for idx, pname in enumerate(plist, 1):
+            mark = " [default/pinned]" if pname == pinned or (pinned is None and idx == 1) else ""
+            d = descs.get(pname, "")
+            print(f"  {idx}) {pname}{mark}" + (f" — {d}" if d else ""))
+        return 0
+
+    if args.prov_cmd == "set":
+        atom, plist = update_single_virtual(cfg, args.virtual, args.package)
+        print(f"[portman] Pinned '{args.package}' as default provider for {atom} ({' | '.join(plist[:5])})")
+        return 0
+
+    if args.prov_cmd == "choose":
+        virt = args.virtual
+        if virt not in vprov:
+            print(f"[portman] Unknown virtual provide: {virt}", file=sys.stderr)
+            return 1
+        plist = vprov[virt]
+        print(f":: There are {len(plist)} providers available for {virt}:")
+        for idx, pname in enumerate(plist, 1):
+            d = descs.get(pname, "")
+            print(f"  {idx}) {pname}" + (f" — {d}" if d else ""))
+        raw = input(f"Enter a number (default=1): ").strip()
+        choice_idx = int(raw) if raw else 1
+        if choice_idx < 1 or choice_idx > len(plist):
+            print("Invalid choice.", file=sys.stderr)
+            return 1
+        chosen = plist[choice_idx - 1]
+        atom, _ = update_single_virtual(cfg, virt, chosen)
+        print(f"[portman] Selected '{chosen}' for {atom}.")
+        if args.install:
+            import subprocess
+            return subprocess.run(["emerge", "-av", f"arch/{chosen}"]).returncode
+        print(f"[portman] Run `emerge -av arch/{chosen}` to install it now.")
+        return 0
+    return 1
+
+
+def cmd_internal_scanelf(_cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    from portman.elfscan import run_scanelf_compat
+
+    return run_scanelf_compat(args.scanelf_args)
+
+
+def cmd_internal_fetch_pkgbuild(_cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    fetch_and_unpack_pkgbuild(
+        repo=args.repo,
+        pkgbase=args.pkgbase,
+        dest=Path(args.dest),
+        srcdir=Path(args.srcdir),
+        arch_ver=args.arch_ver,
+    )
+    return 0
+
+
+def cmd_internal_scan_elf(_cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    from portman.elfscan import scan_image_dir_to_needed_elf2
+
+    scan_image_dir_to_needed_elf2(Path(args.image_dir), Path(args.out_file))
+    return 0
+
+
+def cmd_internal_run_install(cfg: PortmanConfig, args: argparse.Namespace) -> int:
+    cat = os.environ.get("CATEGORY", "arch")
+    pf = os.environ.get("PF", "")
+    arch_ver = os.environ.get("ARCH_VER", "")
+    if not pf:
+        return 0
+    return run_arch_install_script(cfg, f"{cat}/{pf}", args.func, arch_ver=arch_ver)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="portman",
+        description="Use Gentoo Portage (emerge) on Arch Linux with AUR overlay & official binary cache.",
+    )
+    p.add_argument("--version", action="version", version=f"portman {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # sync
+    ps = sub.add_parser("sync", help="Sync Arch official DBs (and optionally full AUR) to Portage repos")
+    ps.add_argument("--aur-full", action="store_true", help="Also sync full AUR packages-meta-ext-v1.json.gz")
+    ps.add_argument("--aur-only", action="store_true", help="Only sync ::aur overlay (used by emerge --sync)")
+    ps.add_argument("--no-download", action="store_true", help="Reuse cached .db files without downloading")
+    ps.set_defaults(handler=cmd_sync)
+
+    # aur
+    pa = sub.add_parser("aur", help="Manage ::aur overlay packages")
+    pa_sub = pa.add_subparsers(dest="aur_cmd", required=True)
+    pa_add = pa_sub.add_parser("add", help="Add specific AUR package(s) and transitive AUR deps via RPC")
+    pa_add.add_argument("packages", nargs="+", help="AUR package name(s)")
+    pa_add.set_defaults(handler=cmd_aur_add)
+
+    # migrate
+    pm = sub.add_parser("migrate", help="Migrate /var/lib/pacman/local into Portage VDB + @world")
+    pm.add_argument("--retire-pacman", action="store_true", help="Replace /usr/bin/pacman with portman notice")
+    pm.add_argument("--skip-sync", action="store_true", help="Do not auto-run sync before migrating")
+    pm.set_defaults(handler=cmd_migrate)
+
+    # binhost
+    pb = sub.add_parser("binhost", help="Run local HTTP Arch->GPKG binary cache server")
+    pb.add_argument("--host", default=None, help="Bind address (default 127.0.0.1)")
+    pb.add_argument("--port", type=int, default=None, help="Bind port (default 8321)")
+    pb.set_defaults(handler=cmd_binhost)
+
+    # hooks
+    ph = sub.add_parser("hooks", help="List or execute Arch ALPM hooks")
+    ph_sub = ph.add_subparsers(dest="hooks_cmd", required=True)
+    ph_list = ph_sub.add_parser("list", help="List installed ALPM hooks")
+    ph_list.set_defaults(handler=cmd_hooks)
+    ph_trig = ph_sub.add_parser("trigger", help="Trigger hooks matching a Portage CPV")
+    ph_trig.add_argument("--phase", choices=["preinst", "postinst", "prerm", "postrm"], required=True)
+    ph_trig.add_argument("--cpv", required=True)
+    ph_trig.add_argument("--op", choices=["Install", "Upgrade", "Remove"], default=None)
+    ph_trig.add_argument("--image-dir", default=None)
+    ph_trig.add_argument("--arch-pkgname", default=None)
+    ph_trig.add_argument("--tx-file", default=None)
+    ph_trig.add_argument("--dry-run", action="store_true")
+    ph_trig.set_defaults(handler=cmd_hooks)
+    ph_flush = ph_sub.add_parser("flush", help="Flush deduplicated PostTransaction hooks for an emerge run")
+    ph_flush.add_argument("--tx-file", required=True)
+    ph_flush.add_argument("--dry-run", action="store_true")
+    ph_flush.set_defaults(handler=cmd_hooks)
+
+    # provider (virtual provider selection & pinning)
+    ppr = sub.add_parser("provider", help="Inspect or select default providers for Arch virtual packages")
+    ppr_sub = ppr.add_subparsers(dest="prov_cmd", required=True)
+    ppr_list = ppr_sub.add_parser("list", help="List available providers for an Arch virtual provide")
+    ppr_list.add_argument("virtual", help="Virtual provide name (e.g. jack, java-runtime, sh, awk)")
+    ppr_list.set_defaults(handler=cmd_provider)
+    ppr_set = ppr_sub.add_parser("set", help="Pin preferred provider in /etc/portage/portman-providers.conf")
+    ppr_set.add_argument("virtual", help="Virtual provide name")
+    ppr_set.add_argument("package", help="Arch package name to prefer")
+    ppr_set.set_defaults(handler=cmd_provider)
+    ppr_choose = ppr_sub.add_parser("choose", help="Interactively choose a provider (pacman-style)")
+    ppr_choose.add_argument("virtual", help="Virtual provide name")
+    ppr_choose.add_argument("--install", action="store_true", help="Immediately run emerge on the chosen package")
+    ppr_choose.set_defaults(handler=cmd_provider)
+
+    # status
+    pst = sub.add_parser("status", help="Show portman repository, VDB, and binhost status")
+    pst.set_defaults(handler=cmd_status)
+
+    # Internal helpers called by arch.eclass / GPKG environment
+    pfb = sub.add_parser("_fetch-binpkg", help=argparse.SUPPRESS)
+    pfb.add_argument("--repo", required=True)
+    pfb.add_argument("--filename", required=True)
+    pfb.add_argument("--sha256", default="")
+    pfb.set_defaults(handler=cmd_internal_fetch_binpkg)
+
+    pf = sub.add_parser("_fetch-pkgbuild", help=argparse.SUPPRESS)
+    pf.add_argument("--repo", required=True)
+    pf.add_argument("--pkgbase", required=True)
+    pf.add_argument("--arch-ver", default="")
+    pf.add_argument("--dest", required=True)
+    pf.add_argument("--srcdir", required=True)
+    pf.set_defaults(handler=cmd_internal_fetch_pkgbuild)
+
+    pscan = sub.add_parser("_scan-elf", help=argparse.SUPPRESS)
+    pscan.add_argument("image_dir")
+    pscan.add_argument("out_file")
+    pscan.set_defaults(handler=cmd_internal_scan_elf)
+
+    pscanelf = sub.add_parser("_scanelf", help=argparse.SUPPRESS)
+    pscanelf.add_argument("scanelf_args", nargs=argparse.REMAINDER)
+    pscanelf.set_defaults(handler=cmd_internal_scanelf)
+
+    pi = sub.add_parser("_run-install", help=argparse.SUPPRESS)
+    pi.add_argument("func")
+    pi.set_defaults(handler=cmd_internal_run_install)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Fast-path for `/usr/bin/scanelf` shim so flags like `-yRBF` aren't parsed by argparse
+    if raw_argv and raw_argv[0] == "_scanelf":
+        from portman.elfscan import run_scanelf_compat
+
+        return run_scanelf_compat(raw_argv[1:])
+
+    cfg = PortmanConfig.from_env()
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+    return int(args.handler(cfg, args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

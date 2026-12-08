@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portman"
+version = "0.1.0"
+description = "Use Gentoo Portage (emerge) natively on Arch Linux with AUR overlay and official Arch binary cache"
+requires-python = ">=3.10"
+
+[project.scripts]
+portman = "portman.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["portman*"]
+
+[tool.setuptools.package-data]
+portman = ["eclass/*.eclass"]
